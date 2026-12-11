@@ -26,6 +26,7 @@ from matplotlib.colors import LinearSegmentedColormap, LogNorm, TwoSlopeNorm
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Rectangle
 from matplotlib.ticker import LogLocator, NullFormatter
+from matplotlib.transforms import Bbox
 import numpy as np
 import torch
 import yaml
@@ -37,7 +38,7 @@ from tqdm import tqdm
 from riddle.evaluation import common_acceptance_auc, riddle_score_scope
 from riddle.metrics import acceptance_report, efficiency_curve
 from riddle.plotting import ScoreLoader, discover, event_size_rows, exact_background_selections, method_family, read_discovery_result, read_metadata, result_paths, result_variant, scientific_protocol, settings_rows, verify_plot_input
-from riddle.figures import cached_plot_calculation, equal_occupancy, plot_calculation_cache, shape_chi2
+from riddle.figures import cached_plot_calculation, equal_occupancy, occupied_geometry, overlaps_data, plot_calculation_cache, shape_chi2
 from riddle.stein_scoring import conditional_gaussianize
 from riddle.storage import file_digest, load_array, open_npz, ram_cache_limit, ram_file_cache, read_json
 
@@ -365,6 +366,35 @@ def _tight_publication_layout(fig):
         fig.tight_layout(pad=0.45)
 
 
+def _performance_legend(ax, title):
+    legend = publication_legend(ax, loc="upper left", title=title, ncol=1, frameon=True, framealpha=0.93,
+                                borderaxespad=0, borderpad=0.42, labelspacing=0.32, handlelength=1.9)
+    renderer = _legend_layout_renderer(ax, initialize=True)
+    axes_box = ax.get_window_extent(renderer)
+    tick_length = max(tick.tick1line.get_markersize() for axis in (ax.xaxis, ax.yaxis)
+                      for tick in axis.get_major_ticks() + axis.get_minor_ticks())
+    inset = renderer.points_to_pixels(tick_length + 3.0 + legend.get_frame().get_linewidth() / 2)
+    area = axes_box.padded(-inset)
+    size = legend.get_window_extent(renderer).size
+    space = area.size - size
+    if np.any(space <= 0):
+        raise RuntimeError(f"Single-column legend exceeds the plotting area for {ax.get_ylabel()} ({title})")
+    fractions = (1.0, 0.0, 0.5, 0.25, 0.75)
+    boxes = [Bbox.from_bounds(*(area.min + space * (x, y)), *size) for x in fractions for y in fractions]
+    peak_y = ax.get_yaxis_transform().transform((0, ax.dataLim.ymax))[1]
+    max_stretch = (max(axes_box.y1, peak_y) - axes_box.y0) / space[1]
+    step = 0.01
+    for attempt in range(1 + math.ceil(math.log(max_stretch) / math.log1p(step))):
+        if attempt:
+            add_y_headroom(ax, step)
+        geometry = occupied_geometry(ax)
+        for box in boxes:
+            if not overlaps_data(ax, box, geometry=geometry):
+                legend.set_bbox_to_anchor(box.transformed(ax.transAxes.inverted()), transform=ax.transAxes)
+                return legend
+    raise RuntimeError(f"No clear position for the single-column legend in {ax.get_ylabel()} ({title})")
+
+
 def _scan_legend(ax, title=None):
     options = dict(title=title, frameon=True, framealpha=0.93, borderpad=0.42,
                    labelspacing=0.32, handlelength=1.5, fontsize=STYLE["legend.fontsize"] - 0.3)
@@ -549,6 +579,13 @@ def _save_figure(fig, ax, stem, formats, overwrite, legend=None):
             _tight_publication_layout(fig)
         except Exception:
             pass
+    if isinstance(legend, dict) and "performance_legend" in legend:
+        legend = _performance_legend(ax, legend["performance_legend"])
+        ymin = ax.get_ylim()[0]
+        for value, tick in zip(ax.get_yticks(), ax.yaxis.get_major_ticks()):
+            if value == ymin:
+                tick.label1.set_visible(False)
+                tick.label2.set_visible(False)
     if scan_legend is not None:
         legend = _scan_legend(ax, **scan_legend["scan_legend"])
         fig.draw_without_rendering()
@@ -1571,10 +1608,12 @@ def plot_performance(cache, output, formats, overwrite, scenarios, variants, reg
                     ax.set_xlim(1e-4, 1)
                     if kind == "roc":
                         ax.set_ylim(0, 1.02)
+                        for minor in (False, True):
+                            ticks = ax.get_yticks(minor=minor)
+                            ax.set_yticks(ticks[(ticks >= 0) & (ticks <= 1)], minor=minor)
                     else:
                         ax.set_ylim(0, 20)
-                    legend = inside_legend(ax, title=title, allow_headroom=False)
-                    save_figure(fig, ax, destination / stem, formats, overwrite, legend)
+                    save_figure(fig, ax, destination / stem, formats, overwrite, {"performance_legend": title})
                 fig, ax = new_figure(r"Signal efficiency, $\epsilon_S$", r"Background rejection, $1/\epsilon_B$")
                 random_x = np.geomspace(1e-5, 1, 500)
                 ax.plot(random_x, 1.0 / random_x, color="0.45", ls="--", lw=0.55, label="Random", zorder=1)
@@ -1606,8 +1645,8 @@ def plot_performance(cache, output, formats, overwrite, scenarios, variants, reg
                     ax.set_xlim(0, 1)
                     ax.set_yscale("log")
                     ax.set_ylim(1, 1e5)
-                    legend = inside_legend(ax, title=title, allow_headroom=False)
-                    save_figure(fig, ax, destination / "background_rejection_vs_signal_efficiency", formats, overwrite, legend)
+                    save_figure(fig, ax, destination / "background_rejection_vs_signal_efficiency", formats, overwrite,
+                                {"performance_legend": title})
                 else:
                     plt.close(fig)
                 if focused:
