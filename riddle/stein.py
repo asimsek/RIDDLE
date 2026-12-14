@@ -3,12 +3,14 @@ import math
 import os
 import random
 import time
+import warnings
 from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .integrity import SCIENTIFIC_VERSION, ordered_epochs, require_finite
 from .model import real_sr_latents
@@ -19,6 +21,14 @@ from .storage import atomic_torch_save, digest, persist_boundary, read_json, res
 from .worker_progress import ProgressStage
 
 PROTOCOL = "stein_witness_v2_exact_laplacian_mass_blind_qscore_cached_tail_rank_closure_gated"
+
+
+SELECTION_WINDOW = 100
+
+
+def validation_selection(history, count):
+    eligible = history[:SELECTION_WINDOW]
+    return ordered_epochs([row["validation_nll"] for row in eligible], min(count, len(eligible)))
 
 
 class SteinPotential(nn.Module):
@@ -186,6 +196,150 @@ def _hard_indices(scores, fraction, groups=None):
         count = max(1, int(math.ceil(len(indices) * fraction)))
         selected.append(indices[torch.argsort(scores[indices], descending=True, stable=True)[:count]])
     return torch.cat(selected)
+
+
+def _grid(raw, minimum, bound):
+    weights = minimum + (1 - minimum * raw.shape[-1]) * F.softmax(raw, dim=-1)
+    edges = (2 * bound) * F.pad(torch.cumsum(weights, dim=-1), (1, 0)) - bound
+    edges[..., 0] = -bound
+    edges[..., -1] = bound
+    return edges, edges[..., 1:] - edges[..., :-1]
+
+
+def _inverse_spline(layer, inputs, params, checks):
+    bins = layer.num_bins
+    bound = layer.tail_bound
+    terms = params.view(*inputs.shape, 3 * bins - 1)
+    network = layer.autoregressive_net
+    if hasattr(network, "hidden_features"):
+        scale = np.sqrt(network.hidden_features)
+        terms[..., :bins].div_(scale)
+        terms[..., bins:2 * bins].div_(scale)
+    flat = inputs.reshape(-1)
+    checks.append(((flat >= -bound) & (flat <= bound)).all())
+    values = flat.clamp(-bound, bound)
+    x, widths = _grid(terms[..., :bins].reshape(-1, bins).contiguous(), layer.min_bin_width, bound)
+    y, heights = _grid(terms[..., bins:2 * bins].reshape(-1, bins).contiguous(), layer.min_bin_height, bound)
+    raw = F.pad(terms[..., 2 * bins:], (1, 1))
+    endpoint = np.log(np.exp(1 - layer.min_derivative) - 1)
+    raw[..., 0] = raw[..., -1] = endpoint
+    derivatives = layer.min_derivative + F.softplus(raw.reshape(-1, bins + 1))
+    index = ((y <= values[:, None]).sum(-1, keepdim=True) - 1).clamp(0, bins - 1)
+
+    def at(array, offset=0):
+        return array.gather(-1, index + offset).squeeze(-1)
+
+    delta = at(heights / widths)
+    left, right = at(derivatives), at(derivatives, 1)
+    distance = values - at(y)
+    height = at(heights)
+    curvature = left + right - 2 * delta
+    a = distance * curvature + height * (delta - left)
+    b = height * left - distance * curvature
+    c = -delta * distance
+    discriminant = b.pow(2) - 4 * a * c
+    checks.append((discriminant >= 0).all())
+    root = (2 * c) / (-b - torch.sqrt(discriminant))
+    return (root * at(widths) + at(x)).view_as(inputs)
+
+
+def _inverse_samples(layers, noise, context):
+    checks = []
+    values = noise
+    for layer in reversed(layers):
+        if hasattr(layer, "autoregressive_net"):
+            current = torch.zeros_like(values)
+            for _ in range(values.shape[1]):
+                params = layer.autoregressive_net(current, context=context)
+                current = _inverse_spline(layer, values, params, checks)
+            values = current
+        else:
+            values = layer.inverse(values, context=context)[0]
+    return values, torch.stack(checks).all() & values.isfinite().all()
+
+
+class _FrozenSampler:
+    def __init__(self, model, count):
+        self.model = model
+        self.count = count
+        self.graph = None
+        self.disabled = False
+        self.replays = 0
+
+    def _capture(self, noise, context):
+        layers = self.model._transform._transforms
+        self.noise = noise.clone()
+        self.context = context.clone()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                _inverse_samples(layers, self.noise, self.context)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            self.values, self.valid = _inverse_samples(layers, self.noise, self.context)
+        self.graph = graph
+
+    def _disable(self, reason):
+        self.disabled = True
+        self.graph = None
+        warnings.warn(f"Using native frozen-background sampling for this fit: {reason}", RuntimeWarning)
+
+    @torch.no_grad()
+    def sample(self, num_samples, context):
+        if (self.disabled or num_samples != 1 or context.shape != (self.count, 1)
+                or not context.is_cuda or context.dtype != torch.float32 or self.model.training
+                or torch.are_deterministic_algorithms_enabled() or torch.is_autocast_enabled()):
+            return self.model.sample(num_samples, context=context)
+        noise = self.model._distribution.sample(1, context=context).squeeze(1)
+        with torch.cuda.device(noise.device):
+            if self.graph is None:
+                try:
+                    self._capture(noise, context)
+                except RuntimeError as error:
+                    self._disable(error)
+            else:
+                self.noise.copy_(noise)
+                self.context.copy_(context)
+            if self.graph is not None:
+                self.graph.replay()
+                if self.valid.item():
+                    if self.replays % 1024 == 0:
+                        expected = self.model._transform.inverse(noise, context=context)[0]
+                        if not torch.equal(expected, self.values):
+                            self._disable("inverse samples did not match exactly")
+                            return expected.unsqueeze(1)
+                    self.replays += 1
+                    return self.values.clone().unsqueeze(1)
+        return self.model._transform.inverse(noise, context=context)[0].unsqueeze(1)
+
+
+def tail_sampler(model, count):
+    if model is None or count != 2048 or model.training or not hasattr(torch.cuda, "CUDAGraph"):
+        return model
+    if any(p.requires_grad or not p.is_cuda or p.dtype != torch.float32 for p in model.parameters()):
+        return model
+    from nflows.distributions.normal import StandardNormal
+    from nflows.flows.base import Flow
+    from nflows.transforms.autoregressive import MaskedPiecewiseRationalQuadraticAutoregressiveTransform
+    from nflows.transforms.base import CompositeTransform
+    from nflows.transforms.permutations import RandomPermutation
+
+    if (type(model) is not Flow or type(model._embedding_net) is not torch.nn.Identity
+            or type(model._distribution) is not StandardNormal or type(model._transform) is not CompositeTransform
+            or tuple(model._distribution._shape) not in ((4,), (5,))):
+        return model
+    layers = model._transform._transforms
+    if not any(type(layer) is MaskedPiecewiseRationalQuadraticAutoregressiveTransform for layer in layers):
+        return model
+    for layer in layers:
+        if type(layer) is RandomPermutation:
+            continue
+        if (type(layer) is not MaskedPiecewiseRationalQuadraticAutoregressiveTransform
+                or layer.tails != "linear" or layer.tail_bound != 8 or layer.num_bins != 8):
+            return model
+    return _FrozenSampler(model, count)
 
 
 def _sample_background(background_model, context, dimensions, count, seed, device):
@@ -451,7 +605,7 @@ def _candidate_metadata(candidates):
     return [{k: candidate[k] for k in ("epoch", "validation_nll", "filename", "sha256")} for candidate in candidates]
 
 
-def _validate_recovery(checkpoint, epochs, settings, background_sha256):
+def _validate_recovery(checkpoint, epochs, settings, background_sha256, *, archived_selection=None):
     if checkpoint.get("scientific_version") != SCIENTIFIC_VERSION or checkpoint.get("core") != "stein_witness":
         raise ValueError("Stein recovery checkpoint uses a different scientific protocol")
     if (checkpoint.get("stein_protocol") != PROTOCOL
@@ -471,7 +625,12 @@ def _validate_recovery(checkpoint, epochs, settings, background_sha256):
     if not isinstance(candidates, list) or not isinstance(files, dict):
         raise ValueError("Stein recovery lacks checkpoint inventory")
     count = settings["training"]["selected_checkpoints"]
-    expected = sorted(range(len(history)), key=lambda i: (history[i]["validation_nll"], i))[:count]
+    expected = validation_selection(history, count)
+    if archived_selection is not None and archived_selection != expected:
+        historical = ordered_epochs([row["validation_nll"] for row in history], min(count, len(history)))
+        if archived_selection != historical:
+            raise ValueError("Archived selection disagrees with its validation-loss history")
+        expected = historical
     if [candidate.get("epoch") for candidate in candidates] != expected:
         raise ValueError("Stein recovery candidates disagree with validation history")
     expected_files = {}
@@ -602,13 +761,16 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
         start = epochs
     durable_history = list(history)
     epoch_seconds = []
+    sampler = corrected_background
+    if corrected_background is not None and additions.get("tail_rank") and torch.device(device).type == "cuda":
+        sampler = tail_sampler(corrected_background, options["batch_size"] * additions["tail_candidate_multiplier"])
     try:
         for epoch in range(start, epochs):
             epoch_started = time.monotonic()
             flow_lr = optimizer.param_groups[0]["lr"]
             progress.substep("Train", 0, len(train_loader))
             train_loss, diagnostics = _epoch(
-                model, train_loader, optimizer, settings, additions, corrected_background,
+                model, train_loader, optimizer, settings, additions, sampler,
                 epoch=epoch, seed=seed, progress=lambda done, total: progress.substep("Train", done, total),
             )
             progress.substep("Validation", 0, len(val_loader))
@@ -636,7 +798,8 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
             stopped = bool(control.get("early_stopping_patience", 0)
                            and epoch + 1 >= control.get("minimum_epochs", 1)
                            and stale >= control["early_stopping_patience"])
-            _offer(candidates, options["selected_checkpoints"], epoch, validation_loss, model)
+            if epoch < SELECTION_WINDOW:
+                _offer(candidates, options["selected_checkpoints"], epoch, validation_loss, model)
             epoch_seconds.append(time.monotonic() - epoch_started)
             durable = persist_boundary(epoch, epochs) or stopped
             if durable:
@@ -678,7 +841,7 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
     write_json(output / "residual_losses.json", {"history": history})
     from .background_stage import record_timing
     record_timing(output, "epochs", sum(epoch_seconds), epoch_seconds=epoch_seconds)
-    order = ordered_epochs([row["validation_nll"] for row in history], options["selected_checkpoints"])
+    order = validation_selection(history, options["selected_checkpoints"])
     if [candidate["epoch"] for candidate in candidates] != order:
         raise ValueError("Buffered Stein Top-N checkpoint inventory disagrees with final selection")
     if set(files) != {f"residual_epoch_{epoch}.pt" for epoch in order}:
@@ -692,7 +855,10 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
         "core": "stein_witness",
         "stein_protocol": PROTOCOL,
         "epochs": order,
-        "criterion": f"{options['selected_checkpoints']} lowest validation Stein objectives",
+        "criterion": f"{len(order)} lowest validation Stein objectives through epoch {min(len(history), SELECTION_WINDOW)}",
+        "checkpoint_policy": "lowest-loss",
+        "selection_window": [1, min(len(history), SELECTION_WINDOW)],
+        "completed_epochs_selected": [epoch + 1 for epoch in order],
         "witness_ensemble": "uniform arithmetic mean of selected Stein witness checkpoint scores",
         "checkpoint_weighting": weighting,
         "checkpoint_weights": [float(value) for value in checkpoint_weights],

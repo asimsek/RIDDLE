@@ -1,4 +1,4 @@
-schema: 1
+schema: 2
 inputs:
   features: [m1, delta_m, tau21_j1, tau21_j2]
   deltaR_features: [deltaR]
@@ -13,7 +13,7 @@ riddle:
   ensemble_fit_selection: all
   ensemble_fit_count: 20
   fits: 20
-  epochs: 100
+  epochs: 200
   fractions: [learned]
   stein:
     hidden_features: 128
@@ -30,7 +30,7 @@ riddle:
       mode: tail_focus
       auto_switch:
         enabled: {riddle: false, iad: false, supervised: false}
-        fallback: {riddle: tail_focus, iad: tail_focus, supervised: potential_qnorm}
+        fallback: {riddle: tail_focus, iad: tail_focus, supervised: tail_focus}
         reference_c_samples: 131072
         efficiencies: [0.004, 0.01, 0.05, 0.1]
         weights: [0.5, 0.3, 0.15, 0.05]
@@ -42,7 +42,7 @@ riddle:
         require_all_working_points: true
       reference_samples: 524288
       reference_split: 0.5
-      mass_bins: 8
+      mass_bins: 1
       energy_weight: 1.5
       operator_weight: 0.6
       operator_gate_z: 1.96
@@ -50,9 +50,7 @@ riddle:
       beta: 0.5
       local_gate_z: 1.28
       local_temperature: 1.0
-      final_mass_bins: 2
-      final_transform: background_cdf_power
-      final_power: 10.0
+      final_transform: identity
       qscore_batch_size: 32768
       inference_batch_size: 16384
       support_guard:

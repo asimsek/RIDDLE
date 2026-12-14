@@ -26,10 +26,10 @@ def _background_identity(inputs):
     return "standard_normal" if info is None else info["source_sha256"]
 
 
-def _scoring(settings):
+def _scoring(settings, *, archived=False):
     from .settings import validate_residual
 
-    return validate_residual(settings)["stein"]["scoring"]
+    return validate_residual(settings, archived=archived)["stein"]["scoring"]
 
 
 def _mode_identity(cfg):
@@ -75,13 +75,18 @@ def _support_identity(cfg):
     return value
 
 
+def transform_metadata(cfg):
+    result = {"final_transform": cfg["final_transform"]}
+    if cfg["final_transform"] != "identity":
+        result.update(final_mass_bins=int(cfg["final_mass_bins"]), final_power=float(cfg["final_power"]))
+    return result
+
+
 def _scoring_identity(cfg):
     return {
         "mode": _mode_identity(cfg),
         "support_guard": _support_identity(cfg),
-        "final_mass_bins": int(cfg["final_mass_bins"]),
-        "final_transform": cfg["final_transform"],
-        "final_power": float(cfg["final_power"]),
+        **transform_metadata(cfg),
         "background_gradient_context_protocol": SUPPORT_CONTEXT_PROTOCOL,
     }
 
@@ -588,7 +593,7 @@ def _validate_calibration_archive(path, saved, order, reference):
             raise ValueError("Stein member calibration mass is misaligned with reference A")
 
 
-def _calibration(output, order, device, cfg, scoring_root):
+def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
     from .stein import build_potential
 
     output = Path(output)
@@ -626,25 +631,39 @@ def _calibration(output, order, device, cfg, scoring_root):
         _validate_calibration_archive(arrays_path, saved, order, reference)
         return saved, arrays_path
 
-    background = _load_background(output, inputs, device)
-    qscore = _qscore(
-        reference, background, device, cfg, scoring_root / ".resume/stein_qscore_cache", background_hash
-    )
-    model = build_potential(device, reference.shape[1], inputs["settings"], initialization="random").eval()
-    model.requires_grad_(False)
     payload = {"mass": reference[:, -1].astype(np.float32)}
     effective = int(cfg["inference_batch_size"])
-    for epoch in order:
-        _load_checkpoint(output, model, int(epoch), device)
-        p, h, w, e, used = _checkpoint_values(
-            model, reference, qscore, contract["witness_regularization"], device,
-            int(cfg["inference_batch_size"]), True,
+    if reuse is not None:
+        saved = read_json(reuse / metadata_path.name)
+        prior = saved["contract"]
+        if (dict(prior, epochs=contract["epochs"], checkpoint_sha256=contract["checkpoint_sha256"]) != contract
+                or any(prior["checkpoint_sha256"].get(k) != v for k, v in contract["checkpoint_sha256"].items())):
+            raise ValueError("Incompatible reference-A calibration or checkpoint identity")
+        _validate_calibration_archive(reuse / arrays_path.name, saved, prior["epochs"], reference)
+        with np.load(reuse / arrays_path.name, allow_pickle=False) as archive:
+            for epoch in order:
+                for field in ("p", "h", "w", "e"):
+                    key = f"{field}_{epoch}"
+                    payload[key] = archive[key]
+        effective = saved["effective_inference_batch_size"]
+    else:
+        background = _load_background(output, inputs, device)
+        qscore = _qscore(
+            reference, background, device, cfg, scoring_root / ".resume/stein_qscore_cache", background_hash
         )
-        payload[f"p_{int(epoch)}"] = p.astype(np.float32)
-        payload[f"h_{int(epoch)}"] = h.astype(np.float32)
-        payload[f"w_{int(epoch)}"] = w.astype(np.float32)
-        payload[f"e_{int(epoch)}"] = e.astype(np.float32)
-        effective = min(effective, used)
+        model = build_potential(device, reference.shape[1], inputs["settings"], initialization="random").eval()
+        model.requires_grad_(False)
+        for epoch in order:
+            _load_checkpoint(output, model, int(epoch), device)
+            p, h, w, e, used = _checkpoint_values(
+                model, reference, qscore, contract["witness_regularization"], device,
+                int(cfg["inference_batch_size"]), True,
+            )
+            payload[f"p_{int(epoch)}"] = p.astype(np.float32)
+            payload[f"h_{int(epoch)}"] = h.astype(np.float32)
+            payload[f"w_{int(epoch)}"] = w.astype(np.float32)
+            payload[f"e_{int(epoch)}"] = e.astype(np.float32)
+            effective = min(effective, used)
     atomic_write(arrays_path, lambda p: save_npz(p, **payload))
     metadata = {
         "schema": 1,
@@ -667,7 +686,7 @@ def member_scores(output, order, z, device, *, mode=None, scoring_root=None, nor
     inputs = json.loads((output / "residual_training_inputs.json").read_text())
     if inputs.get("core") != "stein_witness" or inputs.get("features") != z.shape[1] or not np.isfinite(z).all():
         raise ValueError("Invalid Stein scoring inputs")
-    cfg = _scoring(inputs["settings"] if scoring_settings is None else scoring_settings)
+    cfg = _scoring(inputs["settings"], archived=True) if scoring_settings is None else _scoring(scoring_settings)
     mode = cfg["mode"] if mode is None else mode
     if mode not in ("potential_raw", "potential_qnorm", "local_qnorm", "hybrid", "hybrid_gated", "sic_preserving", "tail_focus"):
         raise ValueError("Unknown Stein scoring mode")
@@ -803,7 +822,7 @@ def _ensemble_reference(root, selected, device, cfg, settings, reference=None, r
     return raw.astype(np.float32).astype(np.float64), reference, metadata
 
 
-def final_transform(root, selected, raw, z, device, settings, *, reference_mean=None):
+def final_transform(root, selected, raw, z, device, settings, *, reference_mean=None, support_cache=None):
     cfg = _scoring(settings)
     raw = np.asarray(raw, dtype=np.float64)
     z = np.asarray(z)
@@ -819,12 +838,20 @@ def final_transform(root, selected, raw, z, device, settings, *, reference_mean=
     reference_penalty = None
     transform = cfg["final_transform"]
     if cfg["support_guard"]["enabled"]:
-        if reference is None:
-            reference, reference_meta = _load_reference_b(root)
-        penalty, reference_penalty, radius_metadata = _support_penalties(
-            reference, z, cfg, include_reference=transform != "identity",
-            **_support_scores(root, selected, reference, z, device, cfg),
-        )
+        reference, reference_meta = _load_reference_b(root)
+        cache_key = None
+        if support_cache is not None and transform == "identity":
+            cache_key = (digest(z), _json_digest(support_metadata), reference_meta["reference_B_sha256"],
+                         reference_meta["background_model_hash"], reference_meta["mapping_hash"])
+        if cache_key is not None and cache_key in support_cache:
+            penalty, radius_metadata = support_cache[cache_key]
+        else:
+            penalty, reference_penalty, radius_metadata = _support_penalties(
+                reference, z, cfg, include_reference=transform != "identity",
+                **_support_scores(root, selected, reference, z, device, cfg),
+            )
+            if cache_key is not None:
+                support_cache[cache_key] = penalty, radius_metadata
         guarded_raw = raw - penalty
         if not np.isfinite(guarded_raw).all():
             raise FloatingPointError("Nonfinite support-guarded Stein raw score")
@@ -832,7 +859,6 @@ def final_transform(root, selected, raw, z, device, settings, *, reference_mean=
     if transform == "identity":
         return guarded_raw.copy(), guarded_raw.copy(), {
             "final_transform": "identity",
-            "final_mass_bins": int(cfg["final_mass_bins"]),
             "support_guard": support_metadata,
         }
     reference_raw, reference_latents, reference_score_meta = _ensemble_reference(
@@ -887,6 +913,18 @@ def write_root_provenance(root, selected, accepted, settings, mapping_identity, 
         } for m in selected
     }
     selected_checkpoints = {str(m["fit_index"]): [int(e) for e in m["epochs"]] for m in selected}
+    checkpoint_history = {}
+    for member in selected:
+        meta = read_json(root / member["directory"] / "residual_selection.json")
+        if meta["epochs"] != member["epochs"]:
+            raise ValueError("Saved witness selection and ensemble checkpoint identities disagree")
+        policy = meta.get("checkpoint_policy", "lowest-loss")
+        window = meta.get("selection_window")
+        if policy == "lowest-loss" and window is None and meta.get("trained_epochs"):
+            window = [1, meta["trained_epochs"]]
+        checkpoint_history[str(member["fit_index"])] = dict(
+            policy=policy, trained_epochs=meta.get("trained_epochs"), selection_window=window,
+            completed_epochs=[e + 1 for e in meta["epochs"]], validation_losses=meta.get("validation_objective"))
     scoring_identity = {
         "scoring_protocol": SCORING_PROTOCOL,
         "scoring": _scoring_identity(cfg),
@@ -923,10 +961,8 @@ def write_root_provenance(root, selected, accepted, settings, mapping_identity, 
         "local_gate_z": float(cfg["local_gate_z"]),
         "local_temperature": float(cfg["local_temperature"]),
         "support_guard": support,
-        "final_mass_bins": int(cfg["final_mass_bins"]),
-        "final_transform": cfg["final_transform"],
-        "final_power": float(cfg["final_power"]),
-        "gamma": float(cfg["final_power"]),
+        **transform_metadata(cfg),
+        **({"gamma": float(cfg["final_power"])} if cfg["final_transform"] != "identity" else {}),
         "q_reference_hashes": {"A": reference["reference_A_sha256"], "B": reference["reference_B_sha256"]},
         "q_reference_seeds": REFERENCE_SEEDS,
         "background_model_hash": reference["background_model_hash"],
@@ -935,7 +971,10 @@ def write_root_provenance(root, selected, accepted, settings, mapping_identity, 
         "accepted_fits": [int(m["fit_index"]) for m in accepted],
         "selected_checkpoints": selected_checkpoints,
         "selected_checkpoint_sha256": checkpoint_hashes,
-        "conditional_calibration": "equal-occupancy mass bins with interpolated empirical midrank CDF",
+        "checkpoint_history": checkpoint_history,
+        "component_normalization": "global" if cfg["mass_bins"] == 1 else "conditional",
+        "conditional_calibration": ("disabled" if cfg["final_transform"] == "identity" else
+                                    "equal-occupancy mass bins with interpolated empirical midrank CDF"),
         "background_gradient_context_protocol": SUPPORT_CONTEXT_PROTOCOL,
         "precalibration_ensemble_score": f"stein_{cfg['mode']}",
         "discriminating_raw_score": (f"stein_{cfg['mode']}_support_guard" if support["enabled"]

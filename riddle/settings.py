@@ -48,7 +48,7 @@ def sr_closure_mode(value):
     return value
 
 
-def validate_residual(value):
+def validate_residual(value, *, archived=False):
     value = deepcopy(value)
     value.setdefault("core", "residual")
     if value["core"] not in ("residual", "stein_witness"):
@@ -68,7 +68,7 @@ def validate_residual(value):
             "mode": "tail_focus",
             "reference_samples": 524288,
             "reference_split": 0.5,
-            "mass_bins": 8,
+            "mass_bins": 8 if archived else 1,
             "energy_weight": 1.5,
             "operator_weight": 0.6,
             "operator_gate_z": 1.96,
@@ -77,14 +77,14 @@ def validate_residual(value):
             "local_gate_z": 1.28,
             "local_temperature": 1.0,
             "final_mass_bins": 2,
-            "final_transform": "background_cdf_power",
+            "final_transform": "background_cdf_power" if archived else "identity",
             "final_power": 10.0,
             "qscore_batch_size": 32768,
             "inference_batch_size": 16384,
             # Preserve legacy scoring when auto-switch settings are absent.
             "auto_switch": {
                 "enabled": {"riddle": False, "iad": False, "supervised": False},
-                "fallback": {"riddle": "tail_focus", "iad": "tail_focus", "supervised": "potential_qnorm"},
+                "fallback": {"riddle": "tail_focus", "iad": "tail_focus", "supervised": "potential_qnorm" if archived else "tail_focus"},
                 "reference_c_samples": 131072,
                 "efficiencies": [0.004, 0.01, 0.05, 0.1],
                 "weights": [0.5, 0.3, 0.15, 0.05],
@@ -97,7 +97,7 @@ def validate_residual(value):
             },
             "support_guard": {
                 "enabled": True,
-                "statistic": "radius",
+                "statistic": "radius" if archived else "radius_and_qscore",
                 "mass_bins": 8,
                 "gate_quantile": 0.999,
                 "weight": 2.0,
@@ -244,6 +244,9 @@ def validate_residual(value):
     if scoring["final_transform"] not in ("identity", "background_cdf", "background_cdf_power"):
         raise ValueError("Invalid stein.scoring.final_transform")
     number(scoring["final_power"], "stein.scoring.final_power")
+    if scoring["final_transform"] == "identity":
+        scoring.pop("final_mass_bins")
+        scoring.pop("final_power")
     integer(scoring["qscore_batch_size"], "stein.scoring.qscore_batch_size", 1)
     integer(scoring["inference_batch_size"], "stein.scoring.inference_batch_size", 1)
     support_guard = scoring["support_guard"]
@@ -404,7 +407,7 @@ def validate_residual(value):
     for k in ("learning_rate", "gradient_clip_norm"):
         number(t[k], k)
     number(t["weight_decay"], "weight_decay", strict=False)
-    if value["epochs"] < t["selected_checkpoints"]:
+    if value["core"] != "stein_witness" and value["epochs"] < t["selected_checkpoints"]:
         raise ValueError("Epochs must cover the number of selected checkpoints")
     if (value["core"] == "residual" and e["guided_fit"]
             and e["guide_warmup_epochs"] + t["selected_checkpoints"] > value["epochs"]):
@@ -454,7 +457,7 @@ def load_settings(path=DEFAULT_PATH):
     path = Path(path).resolve()
     value = yaml.safe_load(path.read_text())
     keys(value, "schema inputs riddle background injection_scan", "top-level")
-    if type(value["schema"]) is not int or value["schema"] != 1:
+    if type(value["schema"]) is not int or value["schema"] not in (1, 2):
         raise ValueError("Unsupported settings schema")
     inputs = value["inputs"]
     keys(inputs, "features deltaR_features mass_column label_column", "input")
@@ -466,7 +469,7 @@ def load_settings(path=DEFAULT_PATH):
         )
     if inputs["mass_column"] != "mjj" or inputs["label_column"] != "label":
         raise ValueError("Keep mjj and label separate from the input features")
-    value["riddle"] = validate_residual(value["riddle"])
+    value["riddle"] = validate_residual(value["riddle"], archived=value["schema"] == 1)
     b = value["background"]
     background_defaults = {"mapping_validation_batch_size": 65536, "mapping_inference_batch_size": 65536}
     for name, default in background_defaults.items():

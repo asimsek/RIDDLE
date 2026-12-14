@@ -59,6 +59,21 @@ def positive(value):
     return value
 
 
+def background_workers(args):
+    requested = getattr(args, "scan_bg_workers", None)
+    if requested is not None:
+        return requested
+    if (not set(args.methods).issubset({"riddle", "iad", "supervised"})
+            or any(getattr(args, key, False) for key in
+                   ("rescore", "rescore_from", "backfill_checkpoint_scores", "score_sidebands_only"))):
+        return 1
+    limit = 5 if str(getattr(args, "device", "cuda:0")).startswith("cuda") else min(5, args.workers)
+    if getattr(args, "command", getattr(args, "workflow", "run")) == "scan":
+        strengths = getattr(args, "signal_events", None)
+        return min(limit, len(strengths)) if strengths else limit
+    return min(limit, len(getattr(args, "seeds", None) or (42,)))
+
+
 def parser():
     p = argparse.ArgumentParser(description="Independent LaCathode, RIDDLE, R-ANODE, Idealized RIDDLE (IAD), and Supervised RIDDLE LHCO pipelines")
     subs = p.add_subparsers(dest="command", required=True)
@@ -114,8 +129,8 @@ def parser():
                          help="Filesystem/host I/O concurrency; independent of PyTorch compute threads")
         run.add_argument("--verify-workers", type=positive, default=8,
                          help="Maximum checksum threads per process, independent of I/O and training workers (default: 8)")
-        run.add_argument("--scan-bg-workers", type=positive, default=1,
-                         help="Concurrent native background preparations: strengths within each retraining scan seed, or seeds in run mode")
+        run.add_argument("--scan-bg-workers", type=positive,
+                         help="Concurrent background preparations across seeds or retrained scan points (up to 5 by default for Stein methods, capped by --workers on CPU)")
         run.add_argument("--torch-threads", type=positive, default=2,
                          help="Intra-op CPU threads per training process (default: 2)")
         run.add_argument("--mps", choices=["auto", "on", "off"], default="auto")
@@ -131,7 +146,7 @@ def parser():
         rescoring.add_argument("--rescore", action="store_true",
                                help="Re-score completed RIDDLE/IAD/Supervised models in --output without training")
         rescoring.add_argument("--rescore-from", type=Path,
-                               help="Re-score frozen RIDDLE/IAD/Supervised models without training; matching source/output roots update in place")
+                               help="Re-score saved fits into a separate root. Add --last-epoch N for the corresponding fixed checkpoint.")
         run.add_argument("--rescore-workers", type=positive, default=1,
                          help="Concurrent re-scoring seeds in run mode or strengths within each scan seed; each uses --workers fit processes (default: 1)")
         run.add_argument("--sideband-scoring", action=argparse.BooleanOptionalAction, default=True,
@@ -215,8 +230,8 @@ def configure_rescoring(args):
             raise ValueError("The requested scoring and continuation endpoints must agree")
         args.resume = True
         return
-    if any(getattr(args, key, None) for key in ("last_epoch", "checkpoint_archive")):
-        raise ValueError("Exact-epoch and archive options require --backfill-checkpoint-scores")
+    if source is None and any(getattr(args, key, None) for key in ("last_epoch", "checkpoint_archive")):
+        raise ValueError("Exact-epoch and archive options require --backfill-checkpoint-scores or --rescore-from")
     if getattr(args, "extend_witness_to", None):
         validate_witness_continuation(args)
     if not in_place and source is None:
@@ -232,6 +247,9 @@ def configure_rescoring(args):
         raise ValueError(f"{option} conflicts with --background-only")
     source = Path(args.output if in_place else source).resolve()
     destination = Path(args.output).resolve()
+    if destination == source and not (in_place or getattr(args, "rescore_in_place", False)):
+        raise ValueError("--rescore-from requires a separate output root")
+    args.rescore_in_place = destination == source
     if destination != source and (destination.is_relative_to(source) or source.is_relative_to(destination)):
         raise ValueError("Re-scoring roots must match or be separate and nonoverlapping")
     args.rescore_from = source
@@ -317,7 +335,8 @@ def run_campaign(args, *, cancel_event=None, rescore_concurrency=1, lacathode_co
     campaign_runs(args)
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Background preparation cancelled")
-    if (getattr(args, "scan_bg_workers", 1) > 1 and not getattr(args, "score_sidebands_only", False)
+    args.scan_bg_workers = background_workers(args)
+    if (args.scan_bg_workers > 1 and not getattr(args, "score_sidebands_only", False)
             and not getattr(args, "backfill_checkpoint_scores", False)
             and not getattr(args, "rescore_from", None)
             and not getattr(args, "background_phase", None)

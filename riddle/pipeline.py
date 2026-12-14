@@ -575,23 +575,26 @@ def finish(args, contract, *, acceleration,
                      if core == "stein_witness" else None)
     scoring_cfg = effective_scoring
     if shared_scoring:
+        from .stein_scoring import transform_metadata
         stein_scoring = {
             "schema": 2, "mode": effective_scoring["mode"], "settings": effective_scoring,
             "auto_switch": score_decision,
             "configured_candidate_provenance": stein_scoring,
-            "final_reference": "full q-reference B; identical for both candidates and on/off",
+            "final_reference": ("q-reference B for support only" if effective_scoring["final_transform"] == "identity"
+                                else "full q-reference B; identical for both candidates and on/off"),
             "final_reference_sha256": score_decision["identity"]["reference_B_sha256"],
             "final_reference_events": score_decision["identity"]["reference_B_events"],
             "support_guard": effective_scoring["support_guard"],
-            "final_transform": effective_scoring["final_transform"],
-            "final_mass_bins": effective_scoring["final_mass_bins"],
-            "final_power": effective_scoring["final_power"],
+            **transform_metadata(effective_scoring),
             "truth_labels_used_by_selector": False,
         }
         write_json(output / "density/selected_scoring_calibration.json", stein_scoring)
     support_enabled = bool(scoring_cfg["support_guard"]["enabled"]) if scoring_cfg is not None else False
     support_statistic = scoring_cfg["support_guard"]["statistic"] if support_enabled else "disabled"
     support_text = f" with q-reference-B {support_statistic} support guard" if support_enabled else ""
+    normalized = "global" if scoring_cfg and scoring_cfg["mass_bins"] == 1 else "conditional"
+    calibrated = scoring_cfg and scoring_cfg["final_transform"] != "identity"
+    final_text = f" with {scoring_cfg['final_transform']} final calibration" if calibrated else " without final calibration"
     write_json(
         output / "protocol.json",
         {
@@ -609,7 +612,7 @@ def finish(args, contract, *, acceleration,
             "core": core,
             "mixture_loss": (None if core == "stein_witness" else PROTOCOL.get("mixture_loss")),
             "fraction_interpretation": ("not used by stein_witness" if core == "stein_witness" else PROTOCOL.get("fraction_interpretation")),
-            "scan_score": ("configured q-anchored Stein event score; CDF-based modes are already in [0,1]"
+            "scan_score": (f"Stein event score{final_text}"
                            if core == "stein_witness" else PROTOCOL.get("scan_score")),
             "objective": ("neural Stein witness objective against the fixed latent background score field" if core == "stein_witness" else "residual mixture likelihood"),
             "layers": (settings["riddle"]["stein"]["hidden_layers"] if core == "stein_witness" else settings["riddle"]["flow"]["layers"]),
@@ -619,7 +622,7 @@ def finish(args, contract, *, acceleration,
             "gradient_clip": f"{'witness' if core == 'stein_witness' else 'flow'} parameters only; norm {settings['riddle']['training']['gradient_clip_norm']}",
             "ensemble": (
                 (f"arithmetic mean over {result['valid_runs']} selected Stein-witness fits from {result['accepted_runs']} safeguard-valid fits; "
-                 f"{settings['riddle']['training']['selected_checkpoints']} validation-selected epochs per fit with equal checkpoint weights")
+                 f"{result['checkpoints_per_run']} validation-selected epochs per fit with equal checkpoint weights")
                 if core == "stein_witness" else
                 (f"equal-weight mean over {result['valid_runs']} selected fits from {result['accepted_runs']} safeguard-valid fits; "
                  f"{settings['riddle']['training']['selected_checkpoints']} validation-selected epochs per fit with "
@@ -651,7 +654,7 @@ def finish(args, contract, *, acceleration,
                       "log p_signal(z|mjj) ensemble - log q_phi(z|mjj)" if background_correction is not None else
                       "logit conditional background percentile" if active["score_flow"] else "log mean residual/background density ratio"),
             "raw_score": ((f"Stein {scoring_cfg['mode']} ensemble score"
-                           f"{' after q-reference-B ' + support_statistic + ' support correction' if support_enabled else ''} before final calibration")
+                           f"{' after q-reference-B ' + support_statistic + ' support correction' if support_enabled else ''}" + (" before final calibration" if calibrated else ""))
                           if core == "stein_witness" else
                           "log p_signal(z|mjj) ensemble - log q_phi(z|mjj)" if background_correction is not None else
                           "log mean residual/background density ratio"),
@@ -724,17 +727,16 @@ def finish(args, contract, *, acceleration,
                 "inputs": ((("p: RIDDLE SR mapped data mixture; q: mapped pure-background SR reference"
                               if args.method == "iad" else
                               "p: mapped pure-signal SR reference; q: mapped pure-background SR reference")
-                             + " with mjj context for conditional q-normalization"
+                             + f" with {normalized} component normalization"
                              + (f", q-reference-B {support_statistic} support calibration" if support_enabled else "")
-                             + ", and final conditional calibration")
+                             + final_text)
                             if oracle_method and core == "stein_witness" else
-                            ("SR mapped latents with mjj context for conditional q-normalization"
+                            (f"SR mapped latents with {normalized} component normalization"
                              + (f", q-reference-B {support_statistic} support calibration" if support_enabled else "")
-                             + ", and final conditional calibration; no truth labels")
+                             + final_text + "; no truth labels")
                             if core == "stein_witness" else
                             "SR latents plus mass context (mjj - 3.5 TeV) / 0.2 TeV; no truth labels"),
-                "score": (f"{scoring_cfg['mode']} Stein score{support_text} with "
-                          f"{scoring_cfg['final_transform']} final calibration"
+                "score": (f"{scoring_cfg['mode']} Stein score{support_text}{final_text}"
                           if core == "stein_witness" else
                           "log(mean signal density p(z|mjj)) - log q_phi(z|mjj)" if background_correction is not None else
                           "log(mean signal density p(z|mjj)) - log standard-normal latent density"),

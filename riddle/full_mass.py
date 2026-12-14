@@ -151,7 +151,8 @@ def frozen_contract(root, report, workers):
     ensemble = read_json(root / "density/ensemble_selection.json")
     require_complete_ensemble(ensemble)
     ensemble_inputs = read_json(root / "density/ensemble_inputs.json")
-    settings = deepcopy(ensemble_inputs["settings"])
+    from .settings import validate_residual
+    settings = validate_residual(ensemble_inputs["settings"], archived=True)
     if settings.get("core") != "stein_witness" or settings.get("input_space") == "physical":
         raise ValueError("Frozen full-mass scoring currently requires the native latent Stein-witness core")
     cfg = _scoring(settings)
@@ -769,8 +770,9 @@ def _export_full_mass(args, report=None):
     count = int(getattr(args, "sideband_reference_events", 65536))
     original_bundle = None
     original_reference = None
-    if report.get("checkpoint_policy"):
-        primary = Path(report["checkpoint_policy"]["source"])
+    parent = (report.get("checkpoint_policy") or report.get("rescoring", {}).get("identity", {})).get("source")
+    if parent and Path(parent).resolve() != root.resolve():
+        primary = Path(parent)
         prior_path = primary / DERIVED_DIRECTORY / "manifest.json"
         if prior_path.is_file():
             prior = read_json(prior_path)
@@ -881,6 +883,16 @@ def _export_full_mass(args, report=None):
     derivative = frozen["mode"] in ("local_qnorm", "hybrid", "hybrid_gated", "sic_preserving", "tail_focus")
     if derivative:
         q_path, q_meta = work / "qscore.npy", work / "qscore.json"
+        if original_bundle is not None and not q_path.exists() and not q_meta.exists():
+            previous_q = original_bundle.with_name("qscore.npy")
+            previous_latents = original_bundle.with_name("latents.npy")
+            if (previous_q.is_file() and previous_q.with_suffix(".json").is_file() and previous_latents.is_file()
+                    and prior_id["frozen"]["mode"] == frozen["mode"]
+                    and all(prior_id["execution"].get(k) == identity["execution"][k]
+                            for k in ("device", "environment", "spline_cumsum"))
+                    and digest(np.load(previous_latents, mmap_mode="r", allow_pickle=False)) == digest(latents)):
+                _rescore_link(previous_q, q_path)
+                _rescore_link(previous_q.with_suffix(".json"), q_meta)
         if q_path.is_file() and q_meta.is_file():
             if read_json(q_meta).get("sha256") != file_digest(q_path):
                 raise ValueError("Frozen background-gradient cache changed")
@@ -962,7 +974,7 @@ def _rescore_link(source, destination):
         try:
             os.link(source.resolve(), destination)
         except OSError as error:
-            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
+            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EROFS, errno.EACCES):
                 raise
             def verified_copy(temporary):
                 copy_file(source, temporary)
@@ -1077,6 +1089,10 @@ class FrozenPredictor:
     def __init__(self, args, source, selection, settings):
         self.args, self.source, self.selection, self.settings = args, source, selection, settings
         self.members = selection.get("accepted_members", selection["members"])
+        from .settings import validate_residual
+        saved = read_json(source / "density/ensemble_inputs.json")["settings"]
+        self.original = validate_residual(saved, archived=True)["stein"]["scoring"]
+        self.support_cache = {}
         self.environment = environment()
         self.executor = None
 
@@ -1085,7 +1101,9 @@ class FrozenPredictor:
 
         cfg = current["stein"]["scoring"]
         mode = cfg["mode"]
-        if previous is not None and str(previous["selected_scoring_mode"].item()) == mode:
+        from .stein_scoring import _mode_identity
+        if (previous is not None and str(previous["selected_scoring_mode"].item()) == mode
+                and _mode_identity(dict(self.original, mode=mode)) == _mode_identity(cfg)):
             mask = previous["mask"].astype(bool)
             if list(previous["accepted_fit_directories"]) != [m["directory"] for m in self.members]:
                 raise ValueError("Saved fit ordering differs from the frozen ensemble")
@@ -1127,7 +1145,8 @@ class FrozenPredictor:
         table, member_values = self._tables(z, current, previous)
         reference_mean = None if self.executor is None else lambda reference: self._tables(reference, current)[0].mean(axis=0)
         scores, raw, metadata = final_transform(self.args.output / "density", self.selection["members"],
-                                               table.mean(axis=0), z, self.args.device, current, reference_mean=reference_mean)
+                                               table.mean(axis=0), z, self.args.device, current, reference_mean=reference_mean,
+                                               support_cache=self.support_cache)
         return scores, raw, table, member_values, metadata
 
     def __call__(self, z, mode):
@@ -1141,25 +1160,39 @@ def _validate_rescore_source(args, inputs, source_report):
     if not source_report.get("completed") or (source_report["seed"], source_report["scenario"], source_report["contract"]["method"]) != (args.seed, args.scenario, args.method):
         raise ValueError("Re-scoring source must be a completed result for the requested method, scenario and seed")
     old = source_report["contract"]["inputs"]
-    if any(old.get(key) != inputs.get(key) for key in ("files", "event_ids_sha256", "shared_population", "variant")):
+    if any(old.get(key) != inputs.get(key) for key in (
+            "files", "event_ids_sha256", "shared_population", "variant", "preparation", "injection_scan")):
         raise ValueError("Re-scoring requires the identical prepared-data population")
     original_settings = source_report["contract"]["settings"]
     if original_settings["background"] != args.settings["background"]:
         raise ValueError("Re-scoring must preserve the saved background configuration")
     if "density/score_selection.json" not in source_report["artifacts_sha256"]:
         raise ValueError("Re-scoring requires a completed shared-population native result with a frozen selector")
-    settings = validate_residual(deepcopy(args.settings["riddle"]))
-    original = validate_residual(deepcopy(original_settings["riddle"]))
+    settings = validate_residual(args.settings["riddle"])
+    original = validate_residual(original_settings["riddle"], archived=True)
+    settings["epochs"] = original["epochs"]
     if _training_contract(original) != _training_contract(settings):
         raise ValueError("Re-scoring may change scoring settings only; model/training settings must match")
     original_scoring = deepcopy(original["stein"]["scoring"])
     current_scoring = deepcopy(settings["stein"]["scoring"])
+    if (current_scoring["mass_bins"] == 1 and current_scoring["final_transform"] == "identity"
+            and current_scoring["mode"] == "tail_focus" and original_scoring["mode"] in ("tail_focus", "potential_qnorm")):
+        if getattr(args, "rescore_in_place", False) and original_scoring != current_scoring:
+            raise ValueError("Use --rescore-from with a separate output root to migrate the scoring formulation")
+        if original_scoring["support_guard"] != current_scoring["support_guard"]:
+            raise ValueError("Scoring migration must preserve the original support correction")
+        if original_scoring["mass_bins"] not in (1, 8):
+            raise ValueError("Unexpected archived component normalization")
+        for key in ("mode", "mass_bins", "final_transform", "final_power", "final_mass_bins"):
+            original_scoring.pop(key, None)
+            current_scoring.pop(key, None)
     for config in (original_scoring, current_scoring):
         config.pop("support_guard")
         config.pop("auto_switch")
     if original_scoring != current_scoring:
-        raise ValueError("Re-scoring preserves member calibration and reference settings; change only support_guard or auto_switch")
-    return settings
+        raise ValueError("Re-scoring must preserve component weights, reference populations and inference settings")
+    original["stein"]["scoring"] = settings["stein"]["scoring"]
+    return original
 
 
 def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, trend_only=False, scoring_cache=None):
@@ -1168,7 +1201,7 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
     from .metrics import paired_score_metrics
     from .production import validate_result_scores
     from .score_selection import MODES, freeze
-    from .stein_scoring import write_root_provenance
+    from .stein_scoring import transform_metadata, write_root_provenance
 
     source = (Path(args.rescore_from).resolve() / args.method / args.scenario / f"seed_{args.seed:03d}") if source is None else Path(source)
     output = args.output.resolve()
@@ -1224,6 +1257,8 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
     write_root_provenance(output / "density", selection["members"], selection.get("accepted_members", selection["members"]),
                           settings, mapping_identity)
     predictor = FrozenPredictor(args, source, selection, settings)
+    if scoring_cache is not None:
+        predictor.support_cache = scoring_cache.setdefault("support", {})
     with deterministic_spline_sums(), ExitStack() as resources:
         if checkpoints is not None:
             predictor.executor = resources.enter_context(ProcessPoolExecutor(max_workers=min(args.workers, len(predictor.members)),
@@ -1280,22 +1315,28 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
                 write_json(output / "score_comparison.json", paired_score_metrics(arrays, effective["auto_switch"]["efficiencies"]))
     calibration = dict(schema=2, mode=selected_mode, settings=effective, auto_switch=decision,
                        configured_candidate_provenance=read_json(output / "density/stein_scoring_calibration.json"),
-                       final_reference="full q-reference B; identical for both candidates",
+                       final_reference=("q-reference B for support only" if effective["final_transform"] == "identity"
+                                        else "full q-reference B; identical for both candidates"),
                        final_reference_sha256=decision["identity"]["reference_B_sha256"],
                        final_reference_events=decision["identity"]["reference_B_events"],
-                       support_guard=effective["support_guard"], final_transform=effective["final_transform"],
-                       final_mass_bins=effective["final_mass_bins"], final_power=effective["final_power"],
+                       support_guard=effective["support_guard"], **transform_metadata(effective),
                        truth_labels_used_by_selector=False)
     write_json(output / "density/selected_scoring_calibration.json", calibration)
     protocol = read_json(source / "protocol.json")
+    calibration_text = ("no final calibration" if effective["final_transform"] == "identity"
+                        else f"{effective['final_transform']} calibration")
+    from .integrity import SCIENTIFIC_VERSION
+    support_suffix = "_support_guard" if effective["support_guard"]["enabled"] else ""
     protocol.update(settings={**protocol["settings"], "riddle": settings}, stein=settings["stein"],
+                    implementation=f"riddle_stein_witness_v{SCIENTIFIC_VERSION}_{selected_mode}{support_suffix}_scoring",
+                    scan_score=f"Stein {selected_mode} with {calibration_text}",
                     score_selection=decision, stein_scoring=calibration,
-                    score=f"Stein {selected_mode} with frozen {effective['support_guard']['statistic']} support and {effective['final_transform']} calibration",
-                    raw_score=f"Stein {selected_mode} after frozen support correction, before final calibration",
+                    score=f"Stein {selected_mode} with frozen {effective['support_guard']['statistic']} support and {calibration_text}",
+                    raw_score=f"Stein {selected_mode} after frozen support correction",
                     unguarded_ensemble_score=f"arithmetic mean of selected per-fit {selected_mode} Stein scores before support correction",
                     fit_score_note=f"per-fit {selected_mode} Stein scores; support correction is applied only to the ensemble",
                     support_guard=f"q-reference-B {effective['support_guard']['statistic']}; label-free and truth-blind",
-                    inputs="Frozen mapped SR latents and mass context; q-reference-B support and conditional calibration",
+                    inputs=f"Frozen mapped SR latents and mass context with reference-B support and {calibration_text}",
                     rescoring=identity)
     write_json(output / "protocol.json", protocol)
     write_json(output / "score_health.json", validate_result_scores(output, args.method))
@@ -1305,6 +1346,7 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
                                            source=str(source), source_identity=identity["source_report_sha256"],
                                            published_selection_sha256=source_report["artifacts_sha256"]["density/ensemble_selection.json"])
         protocol["checkpoint_policy"] = report["checkpoint_policy"]
+        protocol["ensemble"] = "Arithmetic mean of one specified checkpoint per selected fit"
         protocol["selected_checkpoints"] = selection["selected_checkpoints"]
         if "selected_checkpoints" in report:
             report["selected_checkpoints"] = selection["selected_checkpoints"]
@@ -1475,10 +1517,17 @@ def rescore(args, inputs):
             locked_args = SimpleNamespace(**{**vars(args), "rescore_output_locked": True})
             return rescore(locked_args, inputs)
     source_report = read_json(source / "result.json")
-    if source_report.get("scan_reuse") is not None:
+    nominal = getattr(args, "scan_background_baseline", None)
+    use_normal = (nominal is not None and (inputs.get("injection_scan") or {}).get("signal_events") == nominal
+                  and source != output)
+    if source_report.get("scan_reuse") is not None or use_normal:
         from .scan_cache import refresh_reference, resolve_reference
         settings = _validate_rescore_source(args, inputs, source_report)
-        refreshed = refresh_reference(source, output, source_report, inputs, settings, workers=args.verify_workers)
+        producers = getattr(args, "reuse_results", None) if source != output else None
+        if source != output and not producers:
+            raise ValueError("Supply --reuse-results pointing to the separately rescored normal results")
+        refreshed = refresh_reference(source, output, source_report, inputs, settings, workers=args.verify_workers,
+                                      producers=producers)
         if source == output and getattr(args, "sideband_scoring", True):
             producer, _ = resolve_reference(output, refreshed)
             if (producer / DERIVED_DIRECTORY / "manifest.json").is_file():
@@ -1486,7 +1535,8 @@ def rescore(args, inputs):
         return refreshed
     if source == output:
         return _rescore_in_place(args, inputs)
-    with locked(source / ".resume/command.lock"):
+    source_lock = source / ".resume/command.lock"
+    with locked(source_lock, shared=True) if source_lock.exists() else nullcontext():
         report = _rescore(args, inputs)
         score_sidebands(args, report)
         return report

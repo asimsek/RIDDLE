@@ -113,7 +113,7 @@ def prepare_scan(args):
 
 
 def run_scan(args):
-    from .cli import run_campaign, _run_concurrent, _run_rescore_seeds
+    from .cli import background_workers, run_campaign, _run_concurrent, _run_rescore_seeds
 
     settings = load_settings(args.config)
     population = load_config(getattr(args, "population_config", None))
@@ -159,7 +159,7 @@ def run_scan(args):
             raise ValueError("Injection-scan strengths use different data variants")
         require_background_population(nominal_background, background_population(data, manifest), data)
     from .background_stage import NATIVE_METHODS, run_staged
-    workers = getattr(args, "scan_bg_workers", 1)
+    workers = background_workers(args)
     if workers > 1 and background_mode == "reuse" and rescore_root is None:
         from .worker_progress import emit_message
         emit_message("Background reuse is active; --scan-bg-workers applies to retraining scans")

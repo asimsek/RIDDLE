@@ -148,7 +148,9 @@ def main():
         from .full_mass import rescore
         emit_runtime(environment().get("gpu") or "CPU")
         rescore(args, inputs)
-        score_checkpoints(args, inputs)
+        if any(getattr(args, key, None) for key in (
+                "rescore_in_place", "last_epoch", "checkpoint_archive", "checkpoint_trends")):
+            score_checkpoints(args, inputs)
         return
     if getattr(args, "score_sidebands_only", False):
         if not native_method:

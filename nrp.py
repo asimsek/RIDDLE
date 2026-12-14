@@ -8,7 +8,10 @@ import sys
 
 import yaml
 
-from riddle.cli import METHODS, DEFAULT_METHODS, SCENARIOS, seeds, positive, method_name, add_seed_argument, validate_witness_continuation
+from riddle.cli import (
+    METHODS, DEFAULT_METHODS, SCENARIOS, seeds, positive, method_name, add_seed_argument,
+    validate_witness_continuation, background_workers,
+)
 from riddle.storage import atomic_write
 from riddle.resume import add_resume_options
 
@@ -29,7 +32,7 @@ GPU_TYPES = {
     "h200": ("nvidia.com/h200", None),
 }
 
-A100_MIN_MEMORY_MB = "50000"
+A100_MIN_MEMORY_MB = "40000"
 A100_PCIE_80GB_PRODUCTS = (
     "NVIDIA-A100-80GB-PCIe",
     "NVIDIA-A100-PCIE-80GB",
@@ -84,7 +87,7 @@ def job(args):
         "--workers",
         str(args.workers),
         "--scan-bg-workers",
-        str(getattr(args, "scan_bg_workers", 1)),
+        str(background_workers(args)),
         "--io-workers",
         str(args.io_workers),
         "--verify-workers",
@@ -128,8 +131,8 @@ def job(args):
                 command.extend(["--" + option.replace("_", "-"), str(value)])
         if args.checkpoint_archive:
             command.extend(["--checkpoint-archive", *args.checkpoint_archive])
-    elif any(getattr(args, k, None) for k in ("last_epoch", "checkpoint_archive")):
-        raise ValueError("Exact-epoch and archive options require --backfill-checkpoint-scores")
+    elif not getattr(args, "rescore_from", None) and any(getattr(args, k, None) for k in ("last_epoch", "checkpoint_archive")):
+        raise ValueError("Exact-epoch and archive options require --backfill-checkpoint-scores or --rescore-from")
     elif getattr(args, "extend_witness_to", None):
         validate_witness_continuation(args)
         command.extend(["--extend-witness-to", str(args.extend_witness_to)])
@@ -145,9 +148,13 @@ def job(args):
             source = Path(os.path.normpath(os.path.join("/shared/work/RIDDLE", str(args.rescore_from))))
             default_results = "results/injection_scan" if getattr(args, "workflow", "run") == "scan" else "results"
             destination = Path(os.path.normpath(os.path.join("/shared/work/RIDDLE", str(args.results or default_results))))
-            if source != destination and (source.is_relative_to(destination) or destination.is_relative_to(source)):
-                raise ValueError("--rescore-from and --results must match or be separate and nonoverlapping")
+            if source.is_relative_to(destination) or destination.is_relative_to(source):
+                raise ValueError("--rescore-from and --results must be separate and nonoverlapping")
             command.extend(["--rescore-from", str(args.rescore_from)])
+            if getattr(args, "last_epoch", None):
+                command.extend(["--last-epoch", str(args.last_epoch)])
+            if getattr(args, "checkpoint_archive", None):
+                command.extend(["--checkpoint-archive", *args.checkpoint_archive])
         command.extend(["--rescore-workers", str(getattr(args, "rescore_workers", 1))])
     elif getattr(args, "rescore_workers", 1) != 1:
         raise ValueError("--rescore-workers requires --rescore or --rescore-from")
@@ -378,8 +385,8 @@ def main(argv=None):
                    help="Retrain each LaCathode background flow (default), or share one flow across classifier fits")
     p.add_argument("--epochs", type=positive, help="Override RIDDLE/Idealized-RIDDLE/Supervised-RIDDLE/R-ANODE fit epochs and LaCathode classifier epochs; background stages are unchanged")
     p.add_argument("--workers", type=positive, default=2)
-    p.add_argument("--scan-bg-workers", type=positive, default=1,
-                   help="Concurrent native background preparations across scan strengths or main-workflow seeds")
+    p.add_argument("--scan-bg-workers", type=positive,
+                   help="Concurrent background preparations across seeds or retrained scan points (up to 5 by default for Stein methods)")
     p.add_argument("--io-workers", type=positive, default=4,
                    help="Filesystem/host I/O concurrency")
     p.add_argument("--verify-workers", type=positive, default=8,

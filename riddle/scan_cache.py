@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -122,7 +123,12 @@ def require_scan_compatibility(method, records):
         root, report = nominal_reports[seed]
         producer = Path((report.get("scan_reuse") or {}).get("source_result",
                         (report.get("checkpoint_policy") or {}).get("source", root))).resolve()
-        if (Path(source["source_result"]).resolve() != producer
+        origin = (report.get("rescoring", {}).get("identity", {}).get("source")
+                  if method in ("riddle", "iad", "supervised") else None)
+        if origin and report.get("checkpoint_policy"):
+            original = read_json(producer / "result.json")
+            origin = original.get("rescoring", {}).get("identity", {}).get("source")
+        if (Path(source["source_result"]).resolve() not in (producer, Path(origin).resolve() if origin else producer)
                 or any(report.get("artifacts_sha256", {}).get(name) != checksum
                        for name, checksum in (source["artifacts_sha256"] or {}).items())):
             raise ValueError(f"Nominal background provenance disagrees with the plotted nominal result for {method}, seed {seed}")
@@ -171,30 +177,51 @@ def _frozen_reference_content(report):
 
     value = reference_content(report)
     value.pop("rescoring", None)
-    residual = validate_residual(value["contract"]["settings"]["riddle"])
-    residual["stein"]["scoring"].pop("support_guard")
-    residual["stein"]["scoring"].pop("auto_switch")
+    residual = validate_residual(value["contract"]["settings"]["riddle"], archived=True)
+    for field in ("support_guard", "auto_switch", "mode", "mass_bins", "final_transform", "final_power", "final_mass_bins"):
+        residual["stein"]["scoring"].pop(field, None)
     value["contract"]["settings"]["riddle"] = residual
     value["artifacts_sha256"] = {name: checksum for name, checksum in value["artifacts_sha256"].items()
                                  if name not in RESCORE_MUTABLE_ARTIFACTS}
     return value
 
 
-def refresh_reference(root, output, report, inputs, settings, *, workers=1):
+def refresh_reference(root, output, report, inputs, settings, *, workers=1, producers=()):
     from .storage import atomic_write, copy_file, locked
     from .settings import validate_residual
 
     root, output = Path(root).resolve(), Path(output).resolve()
     reuse = report.get("scan_reuse") or {}
+    if not reuse and producers:
+        reuse = dict(schema=1, source_result=str(root), requested_contract=report["contract"])
     if reuse.get("schema") != 1 or report.get("completed") is not True:
         raise ValueError("Scan re-scoring requires a completed, valid reference")
     if report.get("contract", {}).get("method") not in ("riddle", "iad", "supervised"):
         raise ValueError("Scan reference re-scoring supports RIDDLE, IAD and Supervised")
     source = Path(reuse["source_result"])
-    if not source.is_absolute() or source.resolve() in (root, output):
+    if not source.is_absolute() or source.resolve() == output or (source.resolve() == root and report.get("scan_reuse")):
         raise ValueError("Invalid scan reference source")
     source = source.resolve()
-    with locked(source / ".resume/command.lock"):
+    reuse = deepcopy(reuse)
+    if producers:
+        matches = []
+        for folder in producers:
+            directory = (Path(folder) / report["contract"]["method"] / report["scenario"] / f"seed_{report['seed']:03d}").resolve()
+            if not (directory / "result.json").is_file() or directory in (root, output, source):
+                continue
+            candidate = read_json(directory / "result.json")
+            identity = candidate.get("rescoring", {}).get("identity", {})
+            if (identity.get("source_report_sha256")
+                    and (not report.get("scan_reuse") or identity["source_report_sha256"] == reuse["source_result_sha256"])
+                    and _frozen_reference_content(candidate) == _frozen_reference_content(report)
+                    and candidate["contract"]["settings"]["riddle"]["stein"]["scoring"] == settings["stein"]["scoring"]):
+                matches.append(directory)
+        if len(set(matches)) != 1:
+            raise ValueError(f"Expected one matching rescored normal producer for {root}, found {matches}")
+        source = matches[0]
+        reuse["source_result"] = str(source)
+    source_lock = source / ".resume/command.lock"
+    with locked(source_lock, shared=True) if source_lock.exists() else nullcontext():
         original = read_json(source / "result.json")
         if original.get("completed") is not True or original.get("scan_reuse") is not None:
             raise ValueError("Scan references require an original completed result; finish its re-scoring first")
@@ -205,7 +232,7 @@ def refresh_reference(root, output, report, inputs, settings, *, workers=1):
             raise ValueError("Scan reference requires the identical nominal prepared-data population")
         if _frozen_reference_content(report) != _frozen_reference_content(original):
             raise ValueError("Scan producer training, fits, populations or non-scoring provenance changed; reference refresh refused")
-        current = validate_residual(original["contract"]["settings"]["riddle"])
+        current = validate_residual(original["contract"]["settings"]["riddle"], archived=True)
         if current["stein"]["scoring"] != settings["stein"]["scoring"]:
             raise ValueError("Re-score the referenced main result with the requested scoring settings before updating this scan")
         verify_artifacts(source, original["artifacts_sha256"], "Verify updated scan producer", workers=workers)

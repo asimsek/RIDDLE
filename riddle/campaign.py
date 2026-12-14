@@ -567,6 +567,9 @@ def train_campaign(
     tags = ["learned" if f is None else "fraction_" + str(f).replace(".", "p") for f in fraction_values]
     total = runs * len(tags)
     checkpoints = settings["training"]["selected_checkpoints"]
+    if settings.get("core") == "stein_witness":
+        from .stein import SELECTION_WINDOW
+        checkpoints = min(checkpoints, epochs, SELECTION_WINDOW)
     tests = total * (settings["fit_recovery"]["max_retries"] + 1) * (checkpoints + 1)
     jobs = [dict(fit=c * runs + i + 1, index=i, fraction=fraction_values[c],
                  relative=str(Path(tag) / f"run_{i:03d}"),
@@ -867,8 +870,9 @@ def ensemble_predict(output, z, device, *, return_members=False, return_accepted
     if core == "stein_witness":
         if scoring_settings is None:
             ensemble_inputs = read_json(root / "ensemble_inputs.json")
-            scoring_settings = ensemble_inputs.get("settings", first_inputs["settings"])
-        scoring_settings = validate_residual(scoring_settings)
+            scoring_settings = validate_residual(ensemble_inputs.get("settings", first_inputs["settings"]), archived=True)
+        else:
+            scoring_settings = validate_residual(scoring_settings)
         if stein_mode is None:
             stein_mode = scoring_settings["stein"]["scoring"]["mode"]
         elif stein_mode != scoring_settings["stein"]["scoring"]["mode"]:

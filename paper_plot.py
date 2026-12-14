@@ -1766,13 +1766,12 @@ def plot_score_distributions(groups, records, output, formats, overwrite):
             finite_values = np.concatenate([values[mask] for values, mask in zip(scores, masks)])
             if not len(finite_values):
                 continue
-            if np.min(finite_values) >= 0.0 and np.max(finite_values) <= 1.0:
-                edges = np.linspace(0.0, 1.0, 51)
-            else:
-                low, high = np.quantile(finite_values, [0.001, 0.999])
-                if high <= low:
-                    high = low + 1e-12
-                edges = np.linspace(low, high, 51)
+            low, high = np.min(finite_values), np.max(finite_values)
+            if low >= 0.0 and high <= 1.0:
+                low, high = 0.0, 1.0
+            elif high <= low:
+                high = low + 1e-12
+            edges = np.linspace(low, high, 51)
             population_specs = ((0, "BG", METHOD_LIGHT.get(method, METHOD_COLORS.get(method)), "-"),) if scenario == "background_only" else ((0, "BG", METHOD_LIGHT.get(method, METHOD_COLORS.get(method)), "-"), (1, "signal", METHOD_DARK.get(method, METHOD_COLORS.get(method)), "--"))
             populations = []
             for truth, noun, color, style in population_specs:
@@ -2881,7 +2880,7 @@ def event_count_text(count, sample, validation=False):
     return f"{number:,}" + (f" {noun}" if noun else "")
 
 
-def compact_configuration_rows(extracted, checkpoint_policy=None):
+def compact_configuration_rows(extracted, checkpoint_policy=None, checkpoint_history=None):
     values = {}
     for row in extracted:
         name = row.get("setting", row.get("Setting", row.get("name", "")))
@@ -2913,13 +2912,26 @@ def compact_configuration_rows(extracted, checkpoint_policy=None):
     fits = get("settings.riddle.ensemble_fit_count")
     epochs = get("settings.riddle.epochs")
     selected = get("settings.riddle.training.selected_checkpoints")
+    if checkpoint_history:
+        endpoints = {fit["trained_epochs"] for fit in checkpoint_history.values() if fit.get("trained_epochs")}
+        if endpoints:
+            epochs = ", ".join(map(str, sorted(endpoints)))
+        selected = ", ".join(map(str, sorted({len(fit["completed_epochs"]) for fit in checkpoint_history.values()})))
     if checkpoint_policy:
-        epochs = ", ".join(map(str, sorted(set(checkpoint_policy["epoch_by_fit"].values()))))
         selected = 1
+        fixed = ", ".join(map(str, sorted(set(checkpoint_policy["epoch_by_fit"].values()))))
+        if not checkpoint_history:
+            epochs = fixed
     fit_selection = get("settings.riddle.stein.ensemble_fit_selection")
     ensemble = [part for part in (f"{fits} fits" if fits is not None else None, f"{epochs} epochs" if epochs is not None else None, f"{selected} checkpoints/fit" if selected is not None else None, f"selection: {fit_selection}" if fit_selection is not None else None) if part]
     if ensemble:
         rows.append(("Stein ensemble", "; ".join(ensemble)))
+    if checkpoint_policy:
+        rows.append(("Witness selection", f"Fixed epoch {fixed}"))
+    elif checkpoint_history:
+        windows = sorted({tuple(fit["selection_window"]) for fit in checkpoint_history.values() if fit.get("selection_window")})
+        if windows:
+            rows.append(("Witness selection", "Lowest validation loss over epochs " + ", ".join(f"{a}–{b}" for a, b in windows)))
     batch = get("settings.riddle.training.batch_size")
     lr = get("settings.riddle.training.learning_rate")
     wd = get("settings.riddle.training.weight_decay")
@@ -2948,8 +2960,11 @@ def compact_configuration_rows(extracted, checkpoint_policy=None):
     transform = get("settings.riddle.stein.scoring.final_transform")
     power = get("settings.riddle.stein.scoring.final_power")
     calibration = [part for part in (text_value(transform) if transform is not None else None, f"{final_bins} mass bins" if final_bins is not None else None, f"power {power}" if power is not None else None) if part]
+    component_bins = get("settings.riddle.stein.scoring.mass_bins")
+    if component_bins is not None:
+        rows.append(("Component normalization", "Global" if str(component_bins) == "1" else f"{component_bins} mass bins"))
     if calibration:
-        rows.append(("Final calibration", "; ".join(calibration)))
+        rows.append(("Final calibration", "Disabled" if transform == "identity" else "; ".join(calibration)))
     reference_samples = get("settings.riddle.stein.scoring.reference_samples")
     reference_split = get("settings.riddle.stein.scoring.reference_split")
     reference = [part for part in (f"{reference_samples} samples" if reference_samples is not None else None, f"split {reference_split}" if reference_split is not None else None) if part]
@@ -3032,9 +3047,11 @@ def export_tables(groups, cache, loader, output, file_formats, data_root, verbos
         variant = result_variant(report)
         scenario = report.get("scenario", "")
         protocol = scientific_protocol(report)
-        for setting, value in compact_configuration_rows(extracted, report.get("checkpoint_policy")):
+        scoring = read_metadata(root, report, "protocol.json").get("stein_scoring") or {}
+        history = scoring.get("configured_candidate_provenance", scoring).get("checkpoint_history")
+        for setting, value in compact_configuration_rows(extracted, report.get("checkpoint_policy"), history):
             configuration_values[(variant, protocol, setting)][scenario].add(str(value))
-    setting_order = ["Model", "Stein architecture", "Stein ensemble", "Stein optimization", "Stein scoring", "Support guard", "Final calibration", "Stein reference", "Background map", "Background-map training", "Background correction"]
+    setting_order = ["Model", "Stein architecture", "Stein ensemble", "Witness selection", "Stein optimization", "Stein scoring", "Component normalization", "Support guard", "Final calibration", "Stein reference", "Background map", "Background-map training", "Background correction"]
     table2 = []
     for (variant, protocol, setting), by_scenario in sorted(configuration_values.items(), key=lambda item: (VARIANT_ORDER.index(item[0][0]) if item[0][0] in VARIANT_ORDER else 99, setting_order.index(item[0][2]) if item[0][2] in setting_order else 99, item[0][2])):
         normalized = {scenario: sorted(values) for scenario, values in by_scenario.items()}

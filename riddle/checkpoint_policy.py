@@ -73,8 +73,10 @@ def _recovery(source, report, directory, info, history):
     if not path.is_file():
         raise FileNotFoundError(f"No saved recovery state for {source / prefix}")
     state = load_checkpoint(path, map_location="cpu", weights_only=False)
+    selection = read_json(verified(source, report, prefix / "residual_selection.json"))
     _validate_recovery(state, info["settings"]["epochs"], info["settings"],
-                       (info.get("background_correction") or {}).get("source_sha256"))
+                       (info.get("background_correction") or {}).get("source_sha256"),
+                       archived_selection=selection["epochs"] if "selection_window" not in selection else None)
     if state["history"] != history or state["epoch"] + 1 != len(history):
         raise ValueError(f"Recovery endpoint differs from the registered fit history: {path}")
     for name, checksum in state["files"].items():
@@ -147,7 +149,11 @@ def include_scored_weights(output, identity, inventory):
             supplied = inventory[name].get(epoch)
             if supplied and supplied["sha256"] != checksum:
                 raise ValueError(f"Saved and supplied checkpoint weights differ: {name}, epoch {epoch}")
-            inventory[name][epoch] = dict(epoch=epoch, path=str(folder / relative), sha256=checksum)
+            calibration = {p: saved["artifacts_sha256"][str(relative.parent / p)] for p in
+                           ("stein_scoring_calibration.json", "stein_scoring_calibration.npz")
+                           if str(relative.parent / p) in saved["artifacts_sha256"]}
+            inventory[name][epoch] = dict(epoch=epoch, path=str(folder / relative), sha256=checksum,
+                                          calibration=calibration)
 
 
 def _recovered_weight(job):
@@ -197,8 +203,29 @@ def _recovered_weight(job):
     return name, dict(epoch=epoch, path=str(path), sha256=record["sha256"])
 
 
+def include_extensions(output, identity, inventory):
+    for name, entries in inventory.items():
+        directory = output / "extensions" / name
+        path = directory / "weights.json"
+        if not path.is_file():
+            continue
+        receipt = read_json(path)
+        if receipt["source_identity"] != identity:
+            raise ValueError(f"Continuation belongs to a different fit: {name}")
+        for key, checksum in receipt["weights"].items():
+            epoch = int(key)
+            if epoch in entries and entries[epoch]["sha256"] != checksum:
+                raise ValueError(f"Conflicting saved weights for {name}, epoch {epoch}")
+            path = directory / f"residual_epoch_{epoch - 1}.pt"
+            entry = entries.setdefault(epoch, dict(epoch=epoch, path=str(path), sha256=checksum))
+            entry["trained_epochs"] = max(map(int, receipt["weights"]))
+            if key in receipt.get("validation_losses", {}):
+                entry["validation_loss"] = receipt["validation_losses"][key]
+
+
 def _inventory(source, report, selection, output, archived, args, requested):
     inventory, pending = {}, []
+    include_extensions(output, source_identity(report), archived)
     for member in selection.get("accepted_members", selection["members"]):
         name = member["directory"]
         prefix = Path("density") / name
@@ -211,16 +238,10 @@ def _inventory(source, report, selection, output, archived, args, requested):
                 epoch = int(path.stem.split("_")[-1]) + 1
                 if 0 < epoch <= end:
                     entries[epoch] = dict(epoch=epoch, path=str(source / path), sha256=checksum)
-        entries.update(archived[name])
-        extension_dir = output / "extensions" / name
-        receipt_path = extension_dir / "weights.json"
-        if receipt_path.is_file():
-            receipt = read_json(receipt_path)
-            if receipt["source_identity"] != source_identity(report):
-                raise ValueError(f"Continuation belongs to a different fit: {name}")
-            for epoch, checksum in receipt["weights"].items():
-                path = extension_dir / f"residual_epoch_{int(epoch) - 1}.pt"
-                entries[int(epoch)] = dict(epoch=int(epoch), path=str(path), sha256=checksum)
+        for epoch, entry in archived[name].items():
+            if epoch in entries and entries[epoch]["sha256"] != entry["sha256"]:
+                raise ValueError(f"Checkpoint conflicts with training artifacts for {name}, epoch {epoch}")
+            entries[epoch] = entry
         inventory[name] = entries
         if end not in entries and (getattr(args, "checkpoint_trends", False) or requested == end
                                    or requested is None and max(entries, default=0) < end):
@@ -237,13 +258,13 @@ def _calibrate(job):
     from .enhancements import deterministic_spline_sums
     from .stein_scoring import _calibration
 
-    directory, epoch, root, cfg, device = job
+    directory, epoch, root, cfg, device, reuse = job
     metadata = directory / "stein_scoring_calibration.json"
     arrays = directory / "stein_scoring_calibration.npz"
     if arrays.is_file() and not metadata.exists():
         arrays.unlink()
     with deterministic_spline_sums():
-        _calibration(directory, [epoch], device, cfg, root)
+        _calibration(directory, [epoch], device, cfg, root, reuse=reuse)
 
 
 def _run_fit_task(function, name, task):
@@ -331,7 +352,9 @@ def _continue_fit(job):
     for epoch in range(len(history) + 1, target + 1):
         if epoch % 10 == 0 or epoch == target:
             weights[str(epoch)] = file_digest(folder / f"residual_epoch_{epoch - 1}.pt")
-    write_json(receipt_path, dict(source_identity=identity, anchor_sha256=checksum, weights=weights))
+    write_json(receipt_path, dict(source_identity=identity, anchor_sha256=checksum, weights=weights,
+                                  trained_epochs=len(extended), validation_losses={
+                                      e: extended[int(e) - 1]["validation_nll"] for e in weights}))
 
 
 def training_rows(args, source, report, output):
@@ -378,6 +401,8 @@ def training_rows(args, source, report, output):
 def extend_fits(args, source, report, selection, output, target, archived):
     members = selection.get("accepted_members", selection["members"])
     origin, original_report = fit_origin(source, report, members[0]["directory"])
+    if report.get("rescoring"):
+        origin, original_report = source, report
     owner = origin / DIRECTORY
     owner.mkdir(exist_ok=True)
     identity = source_identity(original_report)
@@ -438,20 +463,36 @@ def stage_selection(args, source, selection, plan, settings):
         directory = root / name
         _rescore_link(path, directory / f"residual_epoch_{epoch}.pt")
         metadata = read_json(source / "density" / name / "residual_selection.json")
+        reuse = None
+        if len(item.get("calibration", {})) == 2:
+            verify_artifacts(path.parent, item["calibration"], workers=1)
+            reuse = path.parent
+        elif epoch in metadata["epochs"]:
+            reuse = source / "density" / name
+        endpoint = max(metadata["trained_epochs"], item.get("trained_epochs", epoch + 1), epoch + 1)
         metadata.update(epochs=[epoch], criterion="fixed completed witness epoch", checkpoint_weights=[1.0],
                         signal_fractions=[0.0], checkpoint_weighting="uniform", witness_ensemble="single checkpoint",
-                        trained_epochs=max(metadata["trained_epochs"], epoch + 1),
-                        maximum_epochs=max(metadata.get("maximum_epochs", metadata["trained_epochs"]), epoch + 1))
+                        trained_epochs=endpoint, maximum_epochs=max(metadata.get("maximum_epochs", endpoint), endpoint))
         metadata.pop("validation_objective", None)
+        history_path = source / "density" / name / "residual_losses.json"
+        if history_path.is_file():
+            history = read_json(history_path)["history"]
+            if epoch < len(history):
+                metadata["validation_objective"] = [history[epoch]["validation_nll"]]
+        if "validation_loss" in item:
+            metadata["validation_objective"] = [item["validation_loss"]]
+        metadata.pop("selection_window", None)
+        metadata.update(checkpoint_policy="last", completed_epochs_selected=[epoch + 1])
         write_json(directory / "residual_selection.json", metadata)
-        jobs[name] = (directory, epoch, root, cfg, args.device)
-    directory = next(iter(jobs.values()))[0]
-    inputs = read_json(directory / "residual_training_inputs.json")
-    with np.load(root / "stein_scoring_reference.npz", allow_pickle=False) as archive:
-        _qscore(archive["reference_A"], _load_background(directory, inputs, args.device), args.device, cfg,
-                root / ".resume/stein_qscore_cache", _background_identity(inputs))
+        jobs[name] = (directory, epoch, root, cfg, args.device, reuse)
+    if any(job[-1] is None for job in jobs.values()):
+        directory = next(iter(jobs.values()))[0]
+        inputs = read_json(directory / "residual_training_inputs.json")
+        with np.load(root / "stein_scoring_reference.npz", allow_pickle=False) as archive:
+            _qscore(archive["reference_A"], _load_background(directory, inputs, args.device), args.device, cfg,
+                    root / ".resume/stein_qscore_cache", _background_identity(inputs))
     fit_tasks(_calibrate, jobs, args)
-    for directory, _, _, _, _ in jobs.values():
+    for directory, *_ in jobs.values():
         inventories[str(directory.relative_to(root))] = {p.name: file_digest(p) for p in directory.iterdir() if p.is_file()}
     selection["configurations"] = [c for c in selection["configurations"] if c["name"] == selection["selected_configuration"]]
     for block in [selection, *selection["configurations"]]:
@@ -551,6 +592,22 @@ def backfill(args, inputs):
             raise ValueError("Checkpoint scoring requires a latent Stein witness")
         return
     out = source / DIRECTORY
+    if args.output.resolve() != source:
+        from .scan_cache import comparison_contract
+        if comparison_contract({"inputs": inputs}) != comparison_contract({"inputs": report["contract"]["inputs"]}):
+            raise ValueError(f"Scan inputs differ from the nominal checkpoint producer: {source}")
+        inputs = report["contract"]["inputs"]
+    if args.output.resolve() != source and (getattr(args, "rescore_from", None) or report.get("rescoring")):
+        requested = getattr(args, "last_epoch", None)
+        if checkpoint_result(source, report, requested) is None:
+            raise ValueError(f"Missing normal checkpoint {requested or 'last'} at {source}. Score the normal result first.")
+        if getattr(args, "checkpoint_trends", False):
+            trends = read_json(out / "trends.json")
+            if trends["source_identity"] != source_identity(report):
+                raise ValueError(f"Normal checkpoint trends are stale at {source}")
+        write_json(args.output / DIRECTORY / "reference.json",
+                   dict(source=str(source), source_identity=source_identity(report), index=str(out / "index.json")))
+        return
     out.mkdir(exist_ok=True)
     with (out / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -559,8 +616,24 @@ def backfill(args, inputs):
         options = copy(args)
         options.settings = deepcopy(settings)
         target = getattr(args, "extend_witness_to", None)
-        archived = archive_weights(getattr(args, "checkpoint_archive", None), source, report,
+        ancestor = report.get("rescoring", {}).get("identity", {})
+        origin = Path(ancestor.get("source", source)).resolve()
+        archived_report = report
+        if origin != source:
+            if file_digest(origin / "result.json") != ancestor["source_report_sha256"]:
+                raise ValueError(f"Original checkpoint producer changed: {origin}")
+            archived_report = read_json(origin / "result.json")
+        archived = archive_weights(getattr(args, "checkpoint_archive", None), origin, archived_report,
                                    selection.get("accepted_members", selection["members"]))
+        if origin != source:
+            include_scored_weights(origin / DIRECTORY, source_identity(archived_report), archived)
+            include_extensions(origin / DIRECTORY, source_identity(archived_report), archived)
+        if ("density/ensemble_reuse.json" in archived_report["artifacts_sha256"]
+                and (getattr(args, "checkpoint_trends", False) or getattr(args, "last_epoch", None))):
+            for name in archived:
+                anchor, parent = fit_origin(origin, archived_report, name)
+                if anchor != origin:
+                    include_extensions(anchor / DIRECTORY, source_identity(parent), {name: archived[name]})
         include_scored_weights(out, source_identity(report), archived)
         if target:
             extend_fits(options, source, report, selection, out, target, archived)
@@ -569,7 +642,8 @@ def backfill(args, inputs):
         epochs = {name: requested or epoch for name, epoch in last.items()}
         missing = [name for name, epoch in epochs.items() if epoch not in inventory[name]]
         if missing:
-            raise ValueError(f"Epoch {requested} missing for {len(missing)} fits: {', '.join(missing)}")
+            raise ValueError(f"Epoch {requested or 'last'} missing at {source} for {len(missing)} fits: {', '.join(missing)}. "
+                             "Supply a verified --checkpoint-archive or recover the missing weights separately.")
         plan = {name: inventory[name][epoch] for name, epoch in epochs.items()}
         levels = set(epochs.values())
         tag = f"epoch_{min(levels):04d}" if len(levels) == 1 else "final_" + "_".join(map(str, epochs.values()))
@@ -604,6 +678,8 @@ def backfill(args, inputs):
                              minimum_background=10, minimum_background_efficiency=1e-4, fits=len(selection["members"]), epochs={})
             scheduled = set(range(10, max(last.values()) + 1, 10)) | levels
             table["missing_epochs"] = sorted(scheduled - common)
+            if table["missing_epochs"]:
+                emit_message(f"Incomplete trend ensemble at {source}, missing epochs {table['missing_epochs']}", kind="WARNING")
             for epoch in sorted(scheduled & common):
                 step = {name: entries[epoch] for name, entries in inventory.items()}
                 hashes = {name: item["sha256"] for name, item in step.items()}
