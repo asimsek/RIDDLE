@@ -68,6 +68,9 @@ def main():
     concurrent = native_method
     workers = getattr(args, "workers", 1)
     if native_method:
+        from .parallel import restore_pod_cpu_affinity
+
+        restore_pod_cpu_affinity()
         workers = min(workers, int(args.runs))
         if getattr(args, "background_phase", None) in ("prepare", "staged"):
             workers = int(getattr(args, "background_concurrency", 1))

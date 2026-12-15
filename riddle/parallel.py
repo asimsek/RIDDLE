@@ -11,6 +11,39 @@ from riddle.progress import _duration, _short_value
 from riddle.worker_progress import _LOCAL_SINK, emit_message, BufferedLog, durable_progress_event, _emit_event
 
 
+def restore_pod_cpu_affinity():
+    if not os.environ.get("RIDDLE_JOB_NAME") or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        root = Path("/sys/fs/cgroup")
+        path = root / "cpuset.cpus.effective"
+        if not path.is_file():
+            path = root / "cpuset/cpuset.effective_cpus"
+        spec = path.read_text().strip()
+        cpus = set()
+        for part in spec.split(","):
+            first, dash, last = part.partition("-")
+            start, end = int(first), int(last if dash else first)
+            if end < start:
+                raise ValueError(f"Invalid CPU range {part}")
+            cpus.update(range(start, end + 1))
+        restored = 0
+        for task in Path("/proc/self/task").iterdir():
+            tid = int(task.name)
+            try:
+                if os.sched_getaffinity(tid) < cpus:
+                    os.sched_setaffinity(tid, cpus)
+                    if os.sched_getaffinity(tid) != cpus:
+                        raise OSError(f"Thread {tid} still has restricted CPU affinity")
+                    restored += 1
+            except ProcessLookupError:
+                continue
+        if restored:
+            emit_message(f"Restored pod CPU affinity to {spec} for {restored} threads", durable=True)
+    except (OSError, ValueError) as error:
+        emit_message(f"Could not restore pod CPU affinity: {error}", kind="WARNING", durable=True)
+
+
 def _fit_worker(events, job, rows, validation, options):
     from contextlib import redirect_stderr, redirect_stdout
     import torch
@@ -42,6 +75,7 @@ def _fit_worker(events, job, rows, validation, options):
                 events.put((fit, "progress", event))
             token = _LOCAL_SINK.set(publish)
             try:
+                restore_pod_cpu_affinity()
                 torch.set_num_threads(options["torch_threads"])
                 torch.set_num_interop_threads(1)
                 install_tensor_batches(options["device"])
