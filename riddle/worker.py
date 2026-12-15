@@ -230,12 +230,20 @@ def main():
                         lacathode_run_layout=FIXED_RUN_LAYOUT if fixed_background else RUN_LAYOUT)
         if getattr(args, "lacathode_replica", False):
             contract["settings"].update(campaign_seed=args.campaign_seed, run_index=args.run_index)
+
+    def wait_for_reuse_slot():
+        if native_method and getattr(args, "background_phase", None) == "staged":
+            from .background_stage import wait_for_stage_release
+
+            wait_for_stage_release(args.output)
+
     path = args.output / "result.json"
     if (inputs.get("injection_scan") or {}).get("schema") == 2:
         from .scan_cache import configure_background_reuse, reuse_completed
         configure_background_reuse(args, contract)
         if reuse_completed(args.output, contract, getattr(args, "scan_result_candidates", ()),
                            resume=args.resume, io_workers=args.io_workers, **policy):
+            wait_for_reuse_slot()
             if native_method and getattr(args, "sideband_scoring", True):
                 from .full_mass import score_sidebands
                 score_sidebands(args)
@@ -245,6 +253,7 @@ def main():
     saved, changes = inspect_resume(args.output, contract, resume=args.resume, **policy)
     completed = saved is not None and saved["completed"]
     if completed:
+        wait_for_reuse_slot()
         verify_artifacts(args.output, saved["artifacts_sha256"])
         validate_result_scores(args.output, args.method)
     if saved is not None:
