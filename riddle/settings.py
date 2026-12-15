@@ -84,7 +84,7 @@ def validate_residual(value, *, archived=False):
             # Preserve legacy scoring when auto-switch settings are absent.
             "auto_switch": {
                 "enabled": {"riddle": False, "iad": False, "supervised": False},
-                "fallback": {"riddle": "tail_focus", "iad": "tail_focus", "supervised": "potential_qnorm" if archived else "tail_focus"},
+                "fallback": {"riddle": "tail_focus", "iad": "tail_focus", "supervised": "potential_qnorm"},
                 "reference_c_samples": 131072,
                 "efficiencies": [0.004, 0.01, 0.05, 0.1],
                 "weights": [0.5, 0.3, 0.15, 0.05],
