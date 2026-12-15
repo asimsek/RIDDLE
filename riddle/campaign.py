@@ -7,7 +7,7 @@ from copy import deepcopy
 from .settings import DEFAULTS, validate_residual
 from riddle.storage import verify_artifacts, read_json, open_npz, load_array, load_checkpoint, copy_file
 from riddle.worker_progress import emit_message
-from riddle.storage import atomic_write, write_json
+from riddle.storage import atomic_save_npz, write_json
 from riddle.storage import digest, file_digest
 from .model import PROTOCOL as SINGLE_PROTOCOL, background_log_prob, real_sr_latents
 from .training import (train_residual, residual_scores, residual_background_log_prob, residual_background_sample,
@@ -326,7 +326,7 @@ def train_member(rows, validation, output, *, relative, index, fraction, epochs,
                  allow_device_change=False):
     """One persisted attempt budget shared by sequential and spawned workers."""
     from .production import NumericalFitError
-    from .storage import locked, save_npz
+    from .storage import locked
 
     if (np.asarray(rows).ndim != 2 or np.asarray(validation).ndim != 2
             or not np.isfinite(rows).all() or not np.isfinite(validation).all()):
@@ -392,9 +392,9 @@ def train_member(rows, validation, output, *, relative, index, fraction, epochs,
                 if not np.array_equal(saved["training"], a) or not np.array_equal(saved["validation"], b):
                     raise ValueError("Saved residual split changed")
         else:
-            atomic_write(split_path, lambda p: save_npz(p, training=a, validation=b))
+            atomic_save_npz(split_path, training=a, validation=b)
         if source_ids is not None:
-            atomic_write(root / "event_roles.npz", lambda p: save_npz(p, train_ids=source_ids[a], validation_ids=source_ids[b], train_indices=a, validation_indices=b))
+            atomic_save_npz(root / "event_roles.npz", train_ids=source_ids[a], validation_ids=source_ids[b], train_indices=a, validation_indices=b)
         terminal = root / "fit.json"
         if state.pop("invalidated_receipt", False):
             terminal.unlink(missing_ok=True)
@@ -459,7 +459,7 @@ def train_member(rows, validation, output, *, relative, index, fraction, epochs,
                 from .storage import save_array
                 validation_name = ("validation_witness_scores.npy" if stein_core else
                                    "validation_log_mixture_ratio.npy")
-                atomic_write(directory / validation_name, lambda p: save_array(p, mixture))
+                save_array(directory / validation_name, mixture)
                 assessment = fit_acceptance(dict(quality=quality, normalization=normalization))
                 if not assessment["fit_valid"]:
                     raise NumericalFitError("Incomplete or invalid fit health assessment")

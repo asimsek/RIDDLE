@@ -838,7 +838,8 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
     except BaseException:
         write_json(output / "residual_losses.json", {"history": durable_history})
         raise
-    write_json(output / "residual_losses.json", {"history": history})
+    if start >= epochs:
+        write_json(output / "residual_losses.json", {"history": history})
     from .background_stage import record_timing
     record_timing(output, "epochs", sum(epoch_seconds), epoch_seconds=epoch_seconds)
     order = validation_selection(history, options["selected_checkpoints"])

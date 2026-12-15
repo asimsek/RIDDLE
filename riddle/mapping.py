@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from .enhancements import Rosenblatt, save_torch, load_torch, clip_gradients
 from .integrity import SCIENTIFIC_VERSION, RIDDLE_BENCHMARK_SCIENTIFIC_VERSION, require_finite, train_flow_epoch
 from .preprocessing import load_dataset
-from .storage import digest, file_digest, write_json, save_array, seed_start, rng_state, restore_rng, atomic_write, save_npz, persist_boundary, read_json, load_array, open_npz, load_checkpoint, copy_file
+from .storage import digest, file_digest, write_json, save_array, seed_start, rng_state, restore_rng, atomic_save_npz, persist_boundary, read_json, load_array, open_npz, load_checkpoint, copy_file
 from .worker_progress import emit_message
 
 PREPROCESS_KEYS = ("min", "max", "mean2", "std2", "std2_logit_fix")
@@ -387,7 +387,7 @@ def prepare(data, output, seed, device, *, background, options, data_policy=None
     )
     settings_path = output / "mapping_settings.json"
     write_json(output / "background_settings.json", background)
-    atomic_write(output / "source_partitions.npz", lambda p: save_npz(p, **{k: v["indices"] for k, v in roles.items()}))
+    atomic_save_npz(output / "source_partitions.npz", **{k: v["indices"] for k, v in roles.items()})
     write_json(output / "data_roles.json", {k: dict(source=v["source"]+".npy", events=len(v["indices"]),
                indices_sha256=digest(v["indices"]), truth_labels_used=False) for k, v in roles.items()})
     validation_batch_used = None
@@ -503,11 +503,11 @@ def prepare(data, output, seed, device, *, background, options, data_policy=None
             if key in item:
                 identity_arrays[role+"__"+key] = item[key]
     if identity_arrays:
-        atomic_write(output / "event_roles.npz", lambda p: save_npz(p, **identity_arrays))
+        atomic_save_npz(output / "event_roles.npz", **identity_arrays)
     write_json(output / "role_policy.json", dict(policy=data_policy, truth_labels_used=False))
     def latent_rows(item):
         return np.column_stack((item["mass"], item["z"], np.ones(len(item["z"])), np.zeros(len(item["z"])))).astype(np.float32)
     for name, role in (("training_latents.npy", "residual_train"), ("validation_latents.npy", "evidence"),
                        ("mixture_validation_latents.npy", "mixture_validation")):
-        atomic_write(output / name, lambda p, value=latent_rows(mapped[role]): save_array(p, value))
+        save_array(output / name, latent_rows(mapped[role]))
     return selection, mapper, mapped, mapping_reuse

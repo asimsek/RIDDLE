@@ -358,7 +358,7 @@ def _continue_fit(job):
 
 
 def training_rows(args, source, report, output):
-    from .storage import atomic_write, digest, save_array
+    from .storage import digest, save_array
 
     identity = source_identity(report)
     if args.method != "supervised":
@@ -392,7 +392,7 @@ def training_rows(args, source, report, output):
         torch.use_deterministic_algorithms(deterministic)
     if len(rows) != roles["p_training_events"]:
         raise ValueError("Supervised witness training event count changed")
-    atomic_write(rows_file, lambda path: save_array(path, rows))
+    save_array(rows_file, rows)
     write_json(stamp, dict(sha256=file_digest(rows_file), exact_training_inputs=digest(rows) == roles["p_training_sha256"],
                            event_ids_sha256=roles["p_training_event_ids_sha256"]))
     return rows_file

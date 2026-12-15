@@ -160,6 +160,7 @@ def _invalidate_file_caches(path):
         cache.invalidate(key)
     with _DIGEST_GUARD:
         _DIGEST_CACHE.pop(key, None)
+    return key
 
 
 @contextmanager
@@ -253,16 +254,32 @@ def atomic_write(path, writer):
         with temporary.open("rb") as stream:
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        _invalidate_file_caches(path)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+    _invalidate_file_caches(path)
+
+
+@contextmanager
+def _atomic_stream(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(mode="wb", prefix="." + path.name + "-", dir=path.parent, delete=False)
+    try:
+        with stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stream.name, path)
+    except BaseException:
+        Path(stream.name).unlink(missing_ok=True)
+        raise
 
 
 def _cache_digest(path, value):
     path = Path(path)
-    _invalidate_file_caches(path)
+    key = _invalidate_file_caches(path)
     stat = path.stat()
-    key = str(path.resolve())
     with _DIGEST_GUARD:
         _DIGEST_CACHE[key] = (*_digest_identity(stat), value)
     return value
@@ -328,28 +345,18 @@ def atomic_torch_save(path, value):
     """Atomically torch.save and compute SHA256 during the same write pass."""
     import torch
 
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
-    os.close(fd)
-    temporary = Path(name)
-    try:
-        with temporary.open("wb") as raw:
-            stream = _HashingWriter(raw)
-            torch.save(value, stream)
-            stream.flush()
-            os.fsync(raw.fileno())
-            value_digest = stream.digest.hexdigest()
-        os.replace(temporary, path)
-        return _cache_digest(path, value_digest)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with _atomic_stream(path) as raw:
+        stream = _HashingWriter(raw)
+        torch.save(value, stream)
+    return _cache_digest(path, stream.digest.hexdigest())
 
 
+@_timed_file_operation("Write artifact")
 def write_json(path, value):
     text = json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
     payload = text.encode("utf-8")
-    atomic_write(path, lambda p: p.write_bytes(payload))
+    with _atomic_stream(path) as stream:
+        stream.write(payload)
     _cache_digest(path, hashlib.sha256(payload).hexdigest())
 
 
@@ -360,24 +367,19 @@ def save_npz(path, **arrays):
     _invalidate_file_caches(path)
 
 
+@_timed_file_operation("Write artifact")
+def atomic_save_npz(path, **arrays):
+    with _atomic_stream(path) as stream:
+        np.savez(stream, **arrays)
+    _invalidate_file_caches(path)
+
+
 @_timed_file_operation("Write NumPy array")
 def save_array(path, array):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
-    os.close(fd)
-    temporary = Path(name)
-    try:
-        with temporary.open("wb") as raw:
-            stream = _HashingWriter(raw)
-            np.save(stream, array, allow_pickle=False)
-            stream.flush()
-            os.fsync(raw.fileno())
-            value_digest = stream.digest.hexdigest()
-        os.replace(temporary, path)
-        _cache_digest(path, value_digest)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with _atomic_stream(path) as raw:
+        stream = _HashingWriter(raw)
+        np.save(stream, array, allow_pickle=False)
+    _cache_digest(path, stream.digest.hexdigest())
 
 
 def file_digest(path, *, durable=True):

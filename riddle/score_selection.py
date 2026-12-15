@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .storage import atomic_write, digest, file_digest, save_npz, write_json
+from .storage import atomic_save_npz, digest, file_digest, write_json
 from .stein_scoring import _json_digest, _load_reference_b
 
 MODES = ("tail_focus", "potential_qnorm")
@@ -299,13 +299,13 @@ def freeze(root, settings, method, populations, shared_population, device, *, pr
         decision = choose(ps, qs, cfg, cfg["fallback"][method], enabled,
                           control=control_scores, control_reference=control_reference)
         qt, qa = threshold_split(len(qs), cfg["seed"])
-        atomic_write(scores_path, lambda path: save_npz(path, p_scores=ps, q_scores=qs,
+        atomic_save_npz(scores_path, p_scores=ps, q_scores=qs,
                      p_event_ids=populations["p_ids"] if enabled else np.empty((0, 2), dtype=np.uint64),
                      q_event_ids=populations["q_ids"] if enabled else np.empty((0, 2), dtype=np.uint64),
                      q_threshold_indices=qt, q_assessment_indices=qa,
                      control_event_ids=populations["control_ids"] if control_scores is not None else np.empty((0, 2), dtype=np.uint64),
                      control_scores=np.empty((0, 2)) if control_scores is None else control_scores,
-                     control_reference_scores=np.empty((0, 2)) if control_reference is None else control_reference))
+                     control_reference_scores=np.empty((0, 2)) if control_reference is None else control_reference)
         decision.update(identity=identity, schema=2, selector_scores_sha256=file_digest(scores_path),
                         p_source=populations["p_source"], q_source=populations["q_source"],
                         evaluation_labels_used=False, evaluation_scores_used=False,

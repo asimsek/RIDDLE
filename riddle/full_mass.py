@@ -1,5 +1,6 @@
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import ExitStack, nullcontext
+from contextvars import copy_context
 from copy import deepcopy
 import errno
 import hashlib
@@ -14,7 +15,7 @@ import time
 import numpy as np
 
 from .mass_spectrum import CUTS, MASS_CLOSURE_PROTOCOL, background_closure_fit, event_keys, match_ids, mass_edges
-from .storage import atomic_write, copy_file, digest, environment, file_digest, fingerprint_files, locked, open_npz, read_json, save_array, save_npz, seed_start, verify_artifacts, write_json
+from .storage import atomic_save_npz, atomic_write, copy_file, digest, environment, file_digest, fingerprint_files, load_array, locked, open_npz, ram_file_cache, read_json, save_array, seed_start, verify_artifacts, write_json
 from .worker_progress import emit_message
 
 
@@ -138,6 +139,7 @@ def _verified(root, report, names, workers):
     return selected
 
 
+@ram_file_cache(8 << 20, consume=True)
 def frozen_contract(root, report, workers):
     from .production import require_complete_ensemble
     from .stein import _checkpoint_weights
@@ -161,7 +163,7 @@ def frozen_contract(root, report, workers):
         names.append("density/score_selection.json")
         _verified(root, report, [names[-1]], workers)
         mode = read_json(root / names[-1])["selected_mode"]
-    with np.load(root / "signal_region_scores.npz", allow_pickle=False) as archive:
+    with open_npz(root / "signal_region_scores.npz", allow_pickle=False) as archive:
         if "selected_scoring_mode" in archive and str(archive["selected_scoring_mode"].item()) != mode:
             raise ValueError("The frozen selector and saved SR scoring modes disagree")
         expected_kind = "stein_" + mode
@@ -219,10 +221,6 @@ def frozen_contract(root, report, workers):
                 reference=reference, aggregation="saved_accepted_member_order_arithmetic_mean"), ensemble
 
 
-def _save_array(path, array):
-    atomic_write(path, lambda temporary: save_array(temporary, array))
-
-
 def _inference_worker_init(threads):
     import torch
     torch.set_num_threads(threads)
@@ -247,7 +245,7 @@ def _member_prediction(job):
                                scoring_settings=job["settings"], background_scores=qscore, calibration_arrays=calibration,
                                strict_batch_size=True)
     path = work / f"fit_{int(member['fit_index']):03d}.npy"
-    _save_array(path, values)
+    save_array(path, values)
     write_json(path.with_suffix(".json"), dict(identity=job["identity"], sha256=file_digest(path),
                                              fit_index=member["fit_index"]))
     return member["fit_index"]
@@ -809,15 +807,21 @@ def _export_full_mass(args, report=None):
     started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
     emit_message(f"Frozen sideband scoring START; seed={report['seed']}; mode={frozen['mode']}; utc={started_utc}")
     names = ("innerdata_test.npy", "outerdata_test.npy")
-    with ThreadPoolExecutor(max_workers=args.io_workers) as pool:
-        rows = list(pool.map(lambda name: np.load(data / name, allow_pickle=False).astype(np.float32), names))
-    verify_artifacts(data, {name: inputs["files"][name] for name in names}, workers=getattr(args, "verify_workers", 8))
-    verify_artifacts(data, {"event_ids.npz": inputs["event_ids_sha256"]}, workers=getattr(args, "verify_workers", 8))
-    with np.load(data / "event_ids.npz", allow_pickle=False) as archive:
-        ids = [archive[name] for name in names]
-        test_ids = np.concatenate(ids)
-        development_ids = np.concatenate([archive[name] for name in archive.files
-            if name.endswith(("_train.npy", "_val.npy"))])
+
+    def read_rows(name):
+        return load_array(data / name, allow_pickle=False).astype(np.float32)
+
+    with ram_file_cache(128 << 20, consume=True):
+        verify_artifacts(data, {name: inputs["files"][name] for name in names}, workers=getattr(args, "verify_workers", 8))
+        with ThreadPoolExecutor(max_workers=args.io_workers) as pool:
+            pending = [pool.submit(copy_context().run, read_rows, name) for name in names]
+            rows = [future.result() for future in pending]
+        verify_artifacts(data, {"event_ids.npz": inputs["event_ids_sha256"]}, workers=getattr(args, "verify_workers", 8))
+        with open_npz(data / "event_ids.npz", allow_pickle=False) as archive:
+            ids = [archive[name] for name in names]
+            test_ids = np.concatenate(ids)
+            development_ids = np.concatenate([archive[name] for name in archive.files
+                if name.endswith(("_train.npy", "_val.npy"))])
     if len(np.intersect1d(event_keys(test_ids), event_keys(development_ids))):
         raise ValueError("Full-mass test population overlaps training/validation events")
     sr_rows, sb_rows = rows
@@ -871,13 +875,13 @@ def _export_full_mass(args, report=None):
                                                 contexts, count, seed, args.device,
                                                 batch_size=frozen["settings"]["stein"]["scoring"]["inference_batch_size"],
                                                 strict_batch_size=True)
-        atomic_write(bundle_path, lambda path: save_npz(path, mask=sb_mask, latents=z, reference_D=reference_d))
+        atomic_save_npz(bundle_path, mask=sb_mask, latents=z, reference_D=reference_d)
         write_json(bundle_meta, dict(sha256=file_digest(bundle_path), truth_labels_used=False))
     if original_reference is not None and digest(reference_d) != original_reference:
         raise ValueError("The generated threshold sample differs from the published reference D")
     latents = np.concatenate((z, reference_d))
     if not (work / "latents.npy").is_file():
-        _save_array(work / "latents.npy", latents)
+        save_array(work / "latents.npy", latents)
     elif digest(np.load(work / "latents.npy", mmap_mode="r", allow_pickle=False)) != digest(latents):
         raise ValueError("Frozen inference input cache changed")
     derivative = frozen["mode"] in ("local_qnorm", "hybrid", "hybrid_gated", "sic_preserving", "tail_focus")
@@ -904,7 +908,7 @@ def _export_full_mass(args, report=None):
                 batch_size=frozen["settings"]["stein"]["scoring"]["qscore_batch_size"], runtime_metadata=runtime)
             if runtime["qscore_batch_size_used"] not in (0, runtime["qscore_batch_size_requested"]):
                 raise RuntimeError("Frozen background scoring reduced its batch after GPU OOM; resume with more free GPU memory")
-            _save_array(q_path, qscore)
+            save_array(q_path, qscore)
             write_json(q_meta, dict(sha256=file_digest(q_path), runtime=runtime))
             del model, qscore
     if str(args.device).startswith("cuda"):
@@ -927,12 +931,12 @@ def _export_full_mass(args, report=None):
     with locked(destination / ".resume/full_mass_diagnostics.lock"):
         _recover_mass_diagnostic(destination)
         export.mkdir(parents=True, exist_ok=True)
-        atomic_write(export / "scores.npz", lambda path: save_npz(path, **record))
-        atomic_write(export / "sideband_scores.npz", lambda path: save_npz(path, mass=sb_rows[:, 0],
+        atomic_save_npz(export / "scores.npz", **record)
+        atomic_save_npz(export / "sideband_scores.npz", mass=sb_rows[:, 0],
             event_ids=sb_ids, scores=aligned_sb, mask=sb_mask,
-            cut_masks=record["cut_masks"][:, len(sr_rows):], score_scope=np.array("held_out_sidebands")))
-        atomic_write(export / "reference_D.npz", lambda path: save_npz(path, scores=reference_scores,
-            threshold_indices=threshold_indices, assessment_indices=assessment_indices))
+            cut_masks=record["cut_masks"][:, len(sr_rows):], score_scope=np.array("held_out_sidebands"))
+        atomic_save_npz(export / "reference_D.npz", scores=reference_scores,
+            threshold_indices=threshold_indices, assessment_indices=assessment_indices)
         write_json(export / "validation.json", validation)
         artifacts = {name: file_digest(export / name) for name in
                      ("scores.npz", "sideband_scores.npz", "reference_D.npz", "validation.json")}
@@ -1115,7 +1119,7 @@ class FrozenPredictor:
             work = self.args.output / ".resume/rescore" / identity
             work.mkdir(parents=True, exist_ok=True)
             if not (work / "latents.npy").exists():
-                atomic_write(work / "latents.npy", lambda p: save_array(p, z))
+                save_array(work / "latents.npy", z)
             elif digest(np.load(work / "latents.npy", allow_pickle=False)) != digest(z):
                 raise ValueError("Re-scoring input cache changed")
             derivatives = mode == "tail_focus"
@@ -1126,7 +1130,7 @@ class FrozenPredictor:
                 gradients = _qscore(_support_context(z), background, self.args.device, cfg,
                                     self.args.output / "density/.resume/stein_qscore_cache", _background_identity(inputs))
                 if not (work / "qscore.npy").exists():
-                    atomic_write(work / "qscore.npy", lambda p: save_array(p, gradients))
+                    save_array(work / "qscore.npy", gradients)
                 elif digest(np.load(work / "qscore.npy", allow_pickle=False)) != digest(gradients):
                     raise ValueError("Re-scoring gradient cache changed")
             frozen = dict(members=self.members, settings=current, mode=mode)
@@ -1310,7 +1314,7 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
                 arrays[prefix + "_indices"] = np.array([m["fit_index"] for m in members], dtype=np.int64)
                 arrays[prefix + "_seeds"] = np.array([m["seed"] for m in members], dtype=np.uint32)
                 arrays[prefix + "_directories"] = np.array([m["directory"] for m in members])
-            atomic_write(output / f"{partition}_scores.npz", lambda p: save_npz(p, **arrays))
+            atomic_save_npz(output / f"{partition}_scores.npz", **arrays)
             if partition == "signal_region":
                 write_json(output / "score_comparison.json", paired_score_metrics(arrays, effective["auto_switch"]["efficiencies"]))
     calibration = dict(schema=2, mode=selected_mode, settings=effective, auto_switch=decision,

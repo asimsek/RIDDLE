@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 import numpy as np
 
-from riddle.storage import atomic_write, save_array, save_npz, write_json, digest, file_digest, read_json, load_array, open_npz
+from riddle.storage import atomic_save_npz, save_array, write_json, digest, file_digest, read_json, load_array, open_npz
 from riddle.recovery import EpochRecovery
 from riddle.acceleration import install_tensor_batches, execution_report
 from .latent import prepare, Mapper
@@ -242,7 +242,7 @@ def _prepare_background(args, contract):
         mapping_identity["p_training_sha256"] = oracle_roles["receipt"]["p_training_sha256"]
         mapping_identity["p_validation_sha256"] = oracle_roles["receipt"]["p_validation_sha256"]
         if args.method == "supervised":
-            atomic_write(output / "supervised_witness_training.npy", lambda p: save_array(p, training))
+            save_array(output / "supervised_witness_training.npy", training)
             mapping_identity.pop("training_latents_sha256", None)
             mapping_identity.pop("validation_latents_sha256", None)
             mapping_identity.pop("background_reuse", None)
@@ -554,7 +554,7 @@ def finish(args, contract, *, acceleration,
         closure_report = assess_closure(score, closure["mass"])
         calibration_status = closure_report["status"]
         write_json(output / "calibration/closure.json", closure_report)
-        atomic_write(output / "calibration/closure_scores.npz", lambda p: save_npz(p, mass=closure["mass"], scores=score, raw_scores=raw))
+        atomic_save_npz(output / "calibration/closure_scores.npz", mass=closure["mass"], scores=score, raw_scores=raw)
     else:
         for arrays in exports.values():
             if core != "stein_witness":
@@ -565,7 +565,7 @@ def finish(args, contract, *, acceleration,
     health.update(fit_acceptance(health))
     write_json(output / "method_health.json", health)
     for partition, arrays in exports.items():
-        atomic_write(output / f"{partition}_scores.npz", lambda p: save_npz(p, **arrays))
+        atomic_save_npz(output / f"{partition}_scores.npz", **arrays)
     if shared_scoring:
         from .metrics import paired_score_metrics
         write_json(output / "score_comparison.json", paired_score_metrics(

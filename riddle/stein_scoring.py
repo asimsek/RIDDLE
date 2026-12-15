@@ -7,13 +7,14 @@ import torch
 from scipy.special import ndtri
 
 from .integrity import SCIENTIFIC_VERSION, require_finite
-from .storage import atomic_write, digest, file_digest, load_checkpoint, open_npz, read_json, save_array, save_npz, write_json
+from .storage import atomic_save_npz, digest, file_digest, load_checkpoint, open_npz, ram_file_cache, read_json, save_array, write_json
 
 SCORING_PROTOCOL = "stein_scoring_v6_full_b_reserved_selection"
 SUPPORT_CONTEXT_PROTOCOL = "sr_edge_clamped_gradient_support_v1"
 SUPPORT_CONTEXT_RANGE = (-1.0, 1.0)
 REFERENCE_SEEDS = {"mass_context": 93001, "background_sample": 93002, "split": 93003}
 SELECTOR_REFERENCE_SEEDS = {"mass_context": 94001, "background_sample": 94002}
+CALIBRATION_CACHE_BYTES = 128 << 20
 
 
 def _json_digest(value):
@@ -381,7 +382,7 @@ def prepare_reference(root, members, validation, device, settings, mapping_ident
         raise ValueError("Stein scoring reference split is too small")
     a = np.ascontiguousarray(reference[permutation[:split]], dtype=np.float32)
     b = np.ascontiguousarray(reference[permutation[split:]], dtype=np.float32)
-    atomic_write(npz_path, lambda p: save_npz(p, reference_A=a, reference_B=b))
+    atomic_save_npz(npz_path, reference_A=a, reference_B=b)
     metadata = {
         "schema": 1,
         "scoring_protocol": SCORING_PROTOCOL,
@@ -453,7 +454,7 @@ def prepare_selector_reference(root, selected, settings, device):
     ), dtype=np.float32)
     if c.shape != (count, reference.shape[1]) or not np.isfinite(c).all():
         raise ValueError("Invalid generated selector reference C")
-    atomic_write(npz_path, lambda path: save_npz(path, reference_C=c))
+    atomic_save_npz(npz_path, reference_C=c)
     saved = {"schema": 1, "sampling_contract": contract, "reference_C_sha256": digest(c),
              "reference_file": str(npz_path.relative_to(root)),
              "reference_file_sha256": file_digest(npz_path), "truth_labels_used": False}
@@ -508,7 +509,7 @@ def _qscore(inputs, background_model, device, cfg, cache_root, background_hash):
             array, background_model, device, mass_conditioning=True,
             batch_size=int(cfg["qscore_batch_size"]), runtime_metadata=runtime,
         )
-    atomic_write(path, lambda p: save_array(p, value))
+    save_array(path, value)
     write_json(metadata_path, {
         "identity": identity, "events": int(len(array)), "features": int(array.shape[1] - 1),
         "array_sha256": digest(value), **runtime,
@@ -576,24 +577,26 @@ def _checkpoint_values(model, inputs, qscore, regularization, device, batch_size
     return potential, local, operator, energy, size
 
 
-def _validate_calibration_archive(path, saved, order, reference):
+def _validate_calibration_archive(path, saved, order, reference, *, retained=None):
     if saved.get("calibration_file_sha256") != file_digest(path):
         raise ValueError("Persisted Stein member scoring calibration changed")
     expected = {"mass"}
     for epoch in order:
         expected.update({f"p_{int(epoch)}", f"h_{int(epoch)}", f"w_{int(epoch)}", f"e_{int(epoch)}"})
-    with np.load(path, allow_pickle=False) as archive:
+    with open_npz(path, allow_pickle=False) as archive:
         if set(archive.files) != expected:
             raise ValueError("Incomplete Stein member scoring calibration arrays")
         for name in expected:
             value = archive[name]
             if value.shape != (len(reference),) or value.dtype != np.float32 or not np.isfinite(value).all():
                 raise ValueError("Invalid Stein member scoring calibration arrays")
-        if not np.array_equal(archive["mass"], reference[:, -1].astype(np.float32)):
-            raise ValueError("Stein member calibration mass is misaligned with reference A")
+            if name == "mass" and not np.array_equal(value, reference[:, -1].astype(np.float32)):
+                raise ValueError("Stein member calibration mass is misaligned with reference A")
+            if retained is not None and name in retained:
+                retained[name] = value
 
 
-def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
+def _calibration(output, order, device, cfg, scoring_root, *, reuse=None, retained=None):
     from .stein import build_potential
 
     output = Path(output)
@@ -606,6 +609,8 @@ def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
         reference = np.ascontiguousarray(archive["reference_A"], dtype=np.float32)
     if reference_meta.get("reference_A_sha256") != digest(reference):
         raise ValueError("Stein calibration reference A changed")
+    if retained is not None and len(retained) * len(reference) * reference.itemsize > CALIBRATION_CACHE_BYTES:
+        retained.clear()
     background_hash = _background_identity(inputs)
     if background_hash != reference_meta["background_model_hash"]:
         raise ValueError("Stein calibration background differs from shared q reference")
@@ -628,7 +633,7 @@ def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
         saved = json.loads(metadata_path.read_text())
         if saved.get("contract") != contract:
             raise ValueError("Stein member scoring calibration provenance changed")
-        _validate_calibration_archive(arrays_path, saved, order, reference)
+        _validate_calibration_archive(arrays_path, saved, order, reference, retained=retained)
         return saved, arrays_path
 
     payload = {"mass": reference[:, -1].astype(np.float32)}
@@ -639,12 +644,9 @@ def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
         if (dict(prior, epochs=contract["epochs"], checkpoint_sha256=contract["checkpoint_sha256"]) != contract
                 or any(prior["checkpoint_sha256"].get(k) != v for k, v in contract["checkpoint_sha256"].items())):
             raise ValueError("Incompatible reference-A calibration or checkpoint identity")
-        _validate_calibration_archive(reuse / arrays_path.name, saved, prior["epochs"], reference)
-        with np.load(reuse / arrays_path.name, allow_pickle=False) as archive:
-            for epoch in order:
-                for field in ("p", "h", "w", "e"):
-                    key = f"{field}_{epoch}"
-                    payload[key] = archive[key]
+        fields = dict.fromkeys(f"{field}_{epoch}" for epoch in order for field in ("p", "h", "w", "e"))
+        _validate_calibration_archive(reuse / arrays_path.name, saved, prior["epochs"], reference, retained=fields)
+        payload.update(fields)
         effective = saved["effective_inference_batch_size"]
     else:
         background = _load_background(output, inputs, device)
@@ -664,7 +666,8 @@ def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
             payload[f"w_{int(epoch)}"] = w.astype(np.float32)
             payload[f"e_{int(epoch)}"] = e.astype(np.float32)
             effective = min(effective, used)
-    atomic_write(arrays_path, lambda p: save_npz(p, **payload))
+    atomic_save_npz(arrays_path, **payload)
+    del payload
     metadata = {
         "schema": 1,
         "contract": contract,
@@ -673,10 +676,11 @@ def _calibration(output, order, device, cfg, scoring_root, *, reuse=None):
         "truth_labels_used": False,
     }
     write_json(metadata_path, metadata)
-    _validate_calibration_archive(arrays_path, metadata, order, reference)
+    _validate_calibration_archive(arrays_path, metadata, order, reference, retained=retained)
     return metadata, arrays_path
 
 
+@ram_file_cache(CALIBRATION_CACHE_BYTES, consume=True)
 def member_scores(output, order, z, device, *, mode=None, scoring_root=None, normalization_checks=None,
                   scoring_settings=None, background_scores=None, calibration_arrays=None, strict_batch_size=False):
     from .stein import build_potential, _checkpoint_weights
@@ -704,8 +708,14 @@ def member_scores(output, order, z, device, *, mode=None, scoring_root=None, nor
         if scoring_root is None:
             raise ValueError("q-normalized Stein scoring requires the shared scoring reference")
         if calibration_arrays is None:
-            _, calibration_path = _calibration(output, order, device, cfg, scoring_root)
-            calibration = np.load(calibration_path, allow_pickle=False)
+            fields = ("p", "e", "w") if mode in ("tail_focus", "sic_preserving") else ("p", "h")
+            if mode == "potential_qnorm":
+                fields = ("p",)
+            calibration = dict.fromkeys(f"{field}_{int(epoch)}" for epoch in order for field in fields)
+            calibration["mass"] = None
+            _, calibration_path = _calibration(output, order, device, cfg, scoring_root, retained=calibration)
+            if not calibration:
+                calibration = np.load(calibration_path, allow_pickle=False)
         else:
             calibration = calibration_arrays
             keys = {"mass"} | {f"{field}_{int(epoch)}" for field in ("p", "h", "w", "e") for epoch in order}
@@ -811,7 +821,7 @@ def _ensemble_reference(root, selected, device, cfg, settings, reference=None, r
         raw = reference_mean(reference)
     if not np.isfinite(raw).all():
         raise FloatingPointError("Nonfinite Stein reference-B ensemble score")
-    atomic_write(npz_path, lambda p: save_npz(p, raw=raw.astype(np.float32), mass=reference[:, -1].astype(np.float32)))
+    atomic_save_npz(npz_path, raw=raw.astype(np.float32), mass=reference[:, -1].astype(np.float32))
     metadata = {
         "schema": 1,
         "identity": identity,
