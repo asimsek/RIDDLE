@@ -59,7 +59,6 @@ def _compatible_identity(saved, current, *, allow_new_mapping_identity=False,
     paths.update(("mapping_identity", "oracle_roles", name) for name in
                  ("p_training_sha256", "p_validation_sha256", "q_training_latents_sha256",
                   "q_validation_latents_sha256", "q_closure_latents_sha256"))
-    paths.update(("mapping_identity", "oracle_roles", "selector_reserves", name) for name in ("p", "q"))
     try:
         check_derived_contract(saved, current, allow_device_change=allow_device_change,
                                hash_paths=paths, history_path=history_path)
@@ -139,6 +138,7 @@ def _activate_supervised_ensemble_reuse(output, candidates, identity, contract, 
             "source_result": str(source),
             "source_result_sha256": file_digest(result_path),
             "source_ensemble_inputs_sha256": expected_identity,
+            "source_score_selection_sha256": artifacts.get("density/score_selection.json"),
             "changed_code": changed_code,
             "code_change_approved": bool(changed_code),
             "copied_artifacts": len(selected),
@@ -173,6 +173,7 @@ def reject_scoring_member(output, member, error):
 
         (root / "fit.json").unlink(missing_ok=True)
     selection = read_json(output / "ensemble_selection.json")
+    (output / "score_selection.json").unlink(missing_ok=True)
     selection["status"] = "incomplete"
     write_json(output / "ensemble_selection.json", selection)
     for name in ("stein_scoring_ensemble_reference.json", "stein_scoring_ensemble_reference.npz",
@@ -207,9 +208,17 @@ def member_split(n, seed, index, *, batch_size=256):
     return (order[:count], order[count:], seeds[1])
 
 
+def conditional_stein_closure(directory, epochs, mass_contexts, count, device):
+    from .stein import stein_identity_diagnostics
+
+    contexts = np.random.default_rng(3410).choice(mass_contexts, count, replace=True).astype(np.float32)
+    reference = residual_background_sample(directory, contexts, count, 3411, device)
+    return stein_identity_diagnostics(directory, epochs, reference, device)
+
+
 def assess_fit(directory, epochs, fractions, validation, device, *, sigma, normalization_tests,
                mass_conditioning=False, background_reference=None, profile_validation=None,
-               fixed_coherent_fraction=None):
+               fixed_coherent_fraction=None, persist_health=True):
     """Validate selected checkpoints before any physical/test score is exported."""
     from .production import validate_density_ratio, validation_improvement
 
@@ -239,17 +248,12 @@ def assess_fit(directory, epochs, fractions, validation, device, *, sigma, norma
         reference_scores = residual_scores(directory, epochs, reference, device, stein_mode="potential_raw")
         closure_count = int(correction_inputs["settings"]["stein"]["closure_samples"])
         if mass_conditioning:
-            closure_contexts = np.random.default_rng(3410).choice(
-                validation[:, -1], closure_count, replace=True
-            ).astype(np.float32)
-            closure_reference = residual_background_sample(
-                directory, closure_contexts, closure_count, 3411, device
-            )
+            closure = conditional_stein_closure(directory, epochs, validation[:, -1], closure_count, device)
         else:
             closure_reference = np.random.default_rng(3411).standard_normal(
                 (closure_count, validation.shape[1])
             ).astype(np.float32)
-        closure = stein_identity_diagnostics(directory, epochs, closure_reference, device)
+            closure = stein_identity_diagnostics(directory, epochs, closure_reference, device)
         normalization = dict(
             status=closure["status"], reference="fixed latent background witness reference",
             reference_seed=3407, reference_samples=len(reference), checkpoints=checks,
@@ -266,9 +270,10 @@ def assess_fit(directory, epochs, fractions, validation, device, *, sigma, norma
             normalization.update(reference="standard-normal latent samples at reserved-validation masses",
                                  mass_context_seed=3408, conditional_density=True)
         quality = validation_witness_improvement(valid_scores, reference_scores, sigma=sigma)
-        health = dict(quality=quality, normalization=normalization)
-        health.update(fit_acceptance(health))
-        write_json(directory / "fit_health.json", health)
+        if persist_health:
+            health = dict(quality=quality, normalization=normalization)
+            health.update(fit_acceptance(health))
+            write_json(directory / "fit_health.json", health)
         return quality, normalization, valid_scores
     mixture, reference_sum, checks = None, None, []
     checkpoint_fractions, _ = residual_fraction_probabilities(
@@ -318,6 +323,35 @@ def assess_fit(directory, epochs, fractions, validation, device, *, sigma, norma
     health.update(fit_acceptance(health))
     write_json(directory / "fit_health.json", health)
     return quality, normalization, mixture
+
+
+def stein_ensemble_diagnostics(output, members, witnesses, member_normalizations, zval, device, settings):
+    combined = np.mean(np.stack(witnesses), axis=0)
+    contexts = np.random.default_rng(73407).choice(zval[:, -1], 8192, replace=True).astype(np.float32)
+    reference = residual_background_sample(
+        output / members[0]["directory"], contexts, len(contexts), 73408, device
+    )
+    reference_scores = np.mean(np.stack([
+        residual_scores(output / member["directory"], member["epochs"], reference, device,
+                        stein_mode="potential_raw")
+        for member in members
+    ]), axis=0)
+    from .production import validation_witness_improvement
+    normalization_status = (
+        "passed" if all(item.get("status") == "passed" for item in member_normalizations) else "failed"
+    )
+    return dict(
+        normalization_status=normalization_status,
+        normalization=dict(
+            status=normalization_status,
+            reference="selected-member Stein identity closures",
+            member_statuses=[item.get("status") for item in member_normalizations],
+            member_closures=[item.get("stein_identity_closure") for item in member_normalizations],
+        ),
+        quality=validation_witness_improvement(
+            combined, reference_scores, sigma=settings["fit_recovery"]["validation_sigma"]
+        ),
+    )
 
 
 def train_member(rows, validation, output, *, relative, index, fraction, epochs, seed,
@@ -568,8 +602,7 @@ def train_campaign(
     total = runs * len(tags)
     checkpoints = settings["training"]["selected_checkpoints"]
     if settings.get("core") == "stein_witness":
-        from .stein import SELECTION_WINDOW
-        checkpoints = min(checkpoints, epochs, SELECTION_WINDOW)
+        checkpoints = min(checkpoints, epochs)
     tests = total * (settings["fit_recovery"]["max_retries"] + 1) * (checkpoints + 1)
     jobs = [dict(fit=c * runs + i + 1, index=i, fraction=fraction_values[c],
                  relative=str(Path(tag) / f"run_{i:03d}"),
@@ -631,35 +664,12 @@ def train_campaign(
                     raise ValueError("Accepted RIDDLE members do not share one coherent q_phi denominator")
             if settings.get("core", "residual") == "stein_witness":
                 witnesses = [load_array(output / m["directory"] / "validation_witness_scores.npy") for m in members]
-                combined = np.mean(np.stack(witnesses), axis=0)
-                contexts = np.random.default_rng(73407).choice(zval[:, -1], 8192, replace=True).astype(np.float32)
-                reference = residual_background_sample(
-                    output / members[0]["directory"], contexts, len(contexts), 73408, device
-                )
-                reference_scores = np.mean(np.stack([
-                    residual_scores(output / member["directory"], member["epochs"], reference, device,
-                                    stein_mode="potential_raw")
-                    for member in members
-                ]), axis=0)
-                from .production import validation_witness_improvement
                 member_normalizations = [
                     read_json(output / member["directory"] / "fit_health.json")["normalization"]
                     for member in members
                 ]
-                normalization_status = (
-                    "passed" if all(item.get("status") == "passed" for item in member_normalizations) else "failed"
-                )
-                config["health"] = dict(
-                    normalization_status=normalization_status,
-                    normalization=dict(
-                        status=normalization_status,
-                        reference="selected-member Stein identity closures",
-                        member_statuses=[item.get("status") for item in member_normalizations],
-                        member_closures=[item.get("stein_identity_closure") for item in member_normalizations],
-                    ),
-                    quality=validation_witness_improvement(
-                        combined, reference_scores, sigma=settings["fit_recovery"]["validation_sigma"]
-                    ),
+                config["health"] = stein_ensemble_diagnostics(
+                    output, members, witnesses, member_normalizations, zval, device, settings
                 )
                 config["health"].update(fit_acceptance(config["health"]))
                 config["selection_nll"] = -float(config["health"]["quality"]["mean_witness_gain"])
@@ -788,16 +798,13 @@ def train_campaign(
     require_complete_ensemble(result)
     write_json(output / "ensemble_selection.json", result)
     if settings.get("core") == "stein_witness":
-        from .stein_scoring import prepare_reference, write_root_provenance
+        from .stein_scoring import prepare_reference
 
         scoring_mapping = (mapping_identity if mapping_identity is not None else {
             "training_latents_sha256": digest(ztrain), "validation_latents_sha256": digest(zval)
         })
         prepare_reference(output, chosen["accepted_members"], zval, device, settings, scoring_mapping,
                           allow_device_change=allow_device_change)
-        write_root_provenance(
-            output, chosen["members"], chosen["accepted_members"], settings, scoring_mapping
-        )
     write_json(output / "residual_losses.json", dict(history=chosen["history"], aggregation="mean over selected ensemble fits"))
     emit_message(
         f"RIDDLE: {result['accepted_runs']}/{runs} fits passed safeguards; "
@@ -814,6 +821,14 @@ def validate_normalization(output, features, device):
     root = Path(output)
     selection = read_json(root / "ensemble_selection.json")
     require_complete_ensemble(selection)
+    if selection.get("health_scope"):
+        audit = read_json(root / "checkpoint_diagnostics.json")
+        if (audit["ensemble_selection_sha256"] != file_digest(root / "ensemble_selection.json")
+                or audit["ensemble"]["status"] != "passed"):
+            raise ValueError("Staged Stein identity closure is stale, failed or unavailable")
+        for member in selection["members"]:
+            verify_artifacts(root / member["directory"], member["artifacts_sha256"], "Verify staged RIDDLE density")
+        return audit
     if selection["production_policy"] in (PRODUCTION_POLICY, EVIDENCE_GATED_POLICY):
         members = []
         for member in selection["members"]:
@@ -874,13 +889,8 @@ def ensemble_predict(output, z, device, *, return_members=False, return_accepted
         else:
             scoring_settings = validate_residual(scoring_settings)
         if stein_mode is None:
-            stein_mode = scoring_settings["stein"]["scoring"]["mode"]
-        elif stein_mode != scoring_settings["stein"]["scoring"]["mode"]:
-            scoring_settings = deepcopy(scoring_settings)
-            scoring_settings["stein"] = deepcopy(scoring_settings["stein"])
-            scoring_settings["stein"]["scoring"] = deepcopy(scoring_settings["stein"]["scoring"])
-            scoring_settings["stein"]["scoring"]["mode"] = stein_mode
-            scoring_settings = validate_residual(scoring_settings)
+            from .score_selection import read_decision
+            stein_mode = read_decision(root)["selected_scoring_mode"]
     combined = None
     selected_predictions = []
     accepted_predictions = []
@@ -915,7 +925,7 @@ def ensemble_predict(output, z, device, *, return_members=False, return_accepted
         from .stein_scoring import final_transform, write_root_provenance
 
         scores, raw, final_metadata = final_transform(
-            root, selected, ensemble_raw, z, device, scoring_settings
+            root, selected, ensemble_raw, z, device, scoring_settings, mode=stein_mode
         )
         identity = read_json(root / "ensemble_inputs.json")
         mapping_identity = identity.get("mapping_identity", {

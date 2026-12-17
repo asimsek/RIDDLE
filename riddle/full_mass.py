@@ -157,19 +157,22 @@ def frozen_contract(root, report, workers):
     settings = validate_residual(ensemble_inputs["settings"], archived=True)
     if settings.get("core") != "stein_witness" or settings.get("input_space") == "physical":
         raise ValueError("Frozen full-mass scoring currently requires the native latent Stein-witness core")
-    cfg = _scoring(settings)
-    mode = cfg["mode"]
+    cfg = _scoring(settings, archived=True)
+    mode = cfg.get("mode")
     if "density/score_selection.json" in report["artifacts_sha256"]:
         names.append("density/score_selection.json")
         _verified(root, report, [names[-1]], workers)
-        mode = read_json(root / names[-1])["selected_mode"]
+        from .score_selection import read_decision
+        saved = read_json(root / names[-1])
+        mode = (read_decision(root / "density")["selected_scoring_mode"]
+                if "protocol" in saved and "selected_scoring_mode" in saved else saved["selected_mode"])
     with open_npz(root / "signal_region_scores.npz", allow_pickle=False) as archive:
         if "selected_scoring_mode" in archive and str(archive["selected_scoring_mode"].item()) != mode:
             raise ValueError("The frozen selector and saved SR scoring modes disagree")
         expected_kind = "stein_" + mode
         if not str(archive["score_kind"].item()).startswith(expected_kind):
             raise ValueError("The saved SR score kind differs from the frozen scoring mode")
-    settings["stein"]["scoring"]["mode"] = mode
+    settings["stein"]["scoring"].pop("mode", None)
     if (root / "background/mapping_settings.json").is_file():
         mapping_kind = "enhanced"
         names.extend("background/" + name for name in
@@ -764,6 +767,8 @@ def _export_full_mass(args, report=None):
     if current["files"] != inputs["files"] or current.get("event_ids_sha256") != inputs.get("event_ids_sha256"):
         raise ValueError("Prepared data changed since training; refusing frozen sideband backfill")
     torch.use_deterministic_algorithms(True)
+    from .score_selection import read_decision
+    read_decision(root / "density")
     frozen, ensemble = frozen_contract(root, source_report, getattr(args, "verify_workers", 8))
     count = int(getattr(args, "sideband_reference_events", 65536))
     original_bundle = None
@@ -915,7 +920,7 @@ def _export_full_mass(args, report=None):
         torch.cuda.empty_cache()
     raw = _predict_members(root, work, frozen, key, args)
     scores, guarded_raw, _ = final_transform(root / "density", ensemble["members"], raw, latents,
-                                           args.device, frozen["settings"])
+                                           args.device, frozen["settings"], mode=frozen["mode"])
     aligned_sb = np.full(len(sb_rows), np.nan, dtype=scores.dtype)
     aligned_sb[sb_mask] = scores[:len(z)]
     split = np.random.default_rng([report["seed"], REFERENCE_SEEDS["split"]]).permutation(count)
@@ -959,7 +964,7 @@ def _export_full_mass(args, report=None):
     emit_message(f"Frozen sideband scoring END; utc={ended_utc}; elapsed={time.monotonic() - started:.1f}s", kind="PASS")
 
 
-RESCORE_PROTOCOL = "frozen_native_rescoring_v3_sr_support_context"
+RESCORE_PROTOCOL = "frozen_native_rescoring_v5_checkpoint_diagnostics"
 RESCORE_PARTITIONS = ("signal_region", "test", "validation")
 RESCORE_METHODS = ("riddle", "iad", "supervised")
 RESCORE_MUTABLE_ARTIFACTS = frozenset({"protocol.json", "score_health.json", "score_comparison.json",
@@ -987,10 +992,13 @@ def _rescore_link(source, destination):
             atomic_write(destination, verified_copy)
 
 
-def _rescore_stage(source, output, report, workers, *, checkpoint_policy=False, trend_only=False):
+def _rescore_stage(source, output, report, workers, *, checkpoint_policy=False, trend_only=False, extensions=None):
     from .checkpoint_policy import shared_artifact
 
+    extended_histories = {"density/residual_losses.json"} | {f"density/{fit}/residual_losses.json" for fit in extensions or {}}
     names = [name for name in report["artifacts_sha256"] if name not in RESCORE_MUTABLE_ARTIFACTS
+             and "stein_scoring_reference_C" not in Path(name).parts
+             and (not extensions or name not in extended_histories)
              and (not checkpoint_policy or shared_artifact(name))]
     if trend_only:
         names = [name for name in names if Path(name).name in {"residual_training_inputs.json", "background_correction.pt",
@@ -1010,9 +1018,8 @@ def _rescore_stage(source, output, report, workers, *, checkpoint_policy=False, 
                     path.unlink()
 
 
-def _oracle_selector_roles(args, source, mapper, saved):
-    from .model import with_mass_context
-    from .pipeline import _map_oracle_rows, _oracle_role_seed
+def _oracle_reserved_roles(args, source, saved):
+    from .pipeline import _oracle_role_seed
     from .populations import prepared_config, role_indices
 
     population = prepared_config(args.data)
@@ -1028,24 +1035,20 @@ def _oracle_selector_roles(args, source, mapper, saved):
         raise ValueError("Frozen oracle background rows and event identities are misaligned")
     qparts = role_indices(len(background), population["validation_roles"]["oracle_background"],
                           ("fit", "closure", "selector"), _oracle_role_seed(args.seed, "oracle_background_validation"))
-    _, qz, qm = _map_oracle_rows(mapper, background, 0)
-    selector = dict(q=with_mass_context(qz[qparts["selector"]], qm[qparts["selector"]]),
-                    q_ids=ids["innerdata_extrabkg_val.npy"][qparts["selector"]])
+    selector = dict(q_ids=ids["innerdata_extrabkg_val.npy"][qparts["selector"]])
     if args.method == "supervised":
         signal = np.load(args.data / "innerdata_extrasig_val.npy", allow_pickle=False)
         if len(signal) != len(ids["innerdata_extrasig_val.npy"]):
             raise ValueError("Frozen oracle signal rows and event identities are misaligned")
         pparts = role_indices(len(signal), population["validation_roles"]["supervised_signal"],
                               ("assessment", "selector"), _oracle_role_seed(args.seed, "oracle_signal_validation"))
-        _, pz, pm = _map_oracle_rows(mapper, signal, 1)
-        selector.update(p=with_mass_context(pz[pparts["selector"]], pm[pparts["selector"]]),
-                        p_ids=ids["innerdata_extrasig_val.npy"][pparts["selector"]])
+        selector["p_ids"] = ids["innerdata_extrasig_val.npy"][pparts["selector"]]
         p_train_ids = ids["innerdata_extrasig_train.npy"]
         p_validation_ids = ids["innerdata_extrasig_val.npy"][pparts["assessment"]]
     else:
         p_train_ids, p_validation_ids = saved["residual_train__ids"], saved["evidence__ids"]
     for name in ("p", "q"):
-        if name in selector and (len(selector[name]) != receipt["selector_counts"][name]
+        if name + "_ids" in selector and (len(selector[name + "_ids"]) != receipt["selector_counts"][name]
                                  or digest(selector[name + "_ids"]) != receipt["selector_reserves"][name + "_ids"]):
             raise ValueError("Frozen oracle selector event population changed")
     selector["used_ids"] = np.concatenate([p_train_ids, p_validation_ids, ids["innerdata_extrabkg_train.npy"],
@@ -1054,9 +1057,8 @@ def _oracle_selector_roles(args, source, mapper, saved):
     return dict(selector=selector)
 
 
-def _selector_data(args, source, report):
-    from .mapping import Mapper
-    from .score_selection import selector_populations
+def _reserved_data(args, source):
+    from .score_selection import reserved_populations
 
     roles = read_json(source / "background/data_roles.json")
     with np.load(source / "background/event_roles.npz", allow_pickle=False) as archive:
@@ -1067,6 +1069,7 @@ def _selector_data(args, source, report):
     if digest(indices) != roles["closure"]["indices_sha256"]:
         raise ValueError("Frozen closure role indices changed")
     rows = np.load(args.data / roles["closure"]["source"], mmap_mode="r", allow_pickle=False)[indices]
+    from .mapping import Mapper
     mapper = Mapper(source / "background", args.device)
     z, mask = mapper.map(rows)
     if not np.array_equal(mask, saved["closure__mask"]):
@@ -1076,13 +1079,13 @@ def _selector_data(args, source, report):
     if len(mixture) != len(p_ids) or len(z) != len(saved["closure__ids"]):
         raise ValueError("Frozen selector rows and event identities are misaligned")
     development = {name: dict(ids=saved[name + "__ids"]) for name in roles}
-    development["mixture_validation"].update(z=mixture[:, 1:-2], mass=mixture[:, 0])
-    development["closure"].update(z=z, mass=rows[mask, 0])
-    oracle = _oracle_selector_roles(args, source, mapper, saved) if args.method in ("iad", "supervised") else None
-    populations = selector_populations(development, oracle, args.method, evaluation_ids)
+    oracle = _oracle_reserved_roles(args, source, saved) if args.method in ("iad", "supervised") else None
+    populations = reserved_populations(development, oracle, args.method, evaluation_ids)
     original = read_json(source / "density/score_selection.json")["identity"]
     if (digest(populations["p_ids"]) != original["p_event_ids_sha256"]
             or digest(populations["q_ids"]) != original["q_event_ids_sha256"]
+            or ("reserved_control_ids_sha256" in original and digest(populations["control_ids"])
+                != original["reserved_control_ids_sha256"])
             or ("background_control" in original and digest(populations["control_ids"])
                 != original["background_control"]["event_ids_sha256"])):
         raise ValueError("Frozen re-scoring selector event identities changed")
@@ -1100,11 +1103,10 @@ class FrozenPredictor:
         self.environment = environment()
         self.executor = None
 
-    def _tables(self, z, current, previous=None):
+    def _tables(self, z, mode, previous=None):
         from .stein_scoring import _background_identity, _load_background, _qscore, _support_context
 
-        cfg = current["stein"]["scoring"]
-        mode = cfg["mode"]
+        cfg = dict(self.settings["stein"]["scoring"], mode=mode)
         from .stein_scoring import _mode_identity
         if (previous is not None and str(previous["selected_scoring_mode"].item()) == mode
                 and _mode_identity(dict(self.original, mode=mode)) == _mode_identity(cfg)):
@@ -1133,7 +1135,7 @@ class FrozenPredictor:
                     save_array(work / "qscore.npy", gradients)
                 elif digest(np.load(work / "qscore.npy", allow_pickle=False)) != digest(gradients):
                     raise ValueError("Re-scoring gradient cache changed")
-            frozen = dict(members=self.members, settings=current, mode=mode)
+            frozen = dict(members=self.members, settings=self.settings, mode=mode)
             _predict_members(self.args.output, work, frozen, identity, self.args, executor=self.executor, aggregate=False)
             member_values = np.stack([np.load(work / f"fit_{int(m['fit_index']):03d}.npy", allow_pickle=False)
                                       for m in self.members])
@@ -1144,12 +1146,11 @@ class FrozenPredictor:
     def values(self, z, mode, previous=None):
         from .stein_scoring import final_transform
 
-        current = deepcopy(self.settings)
-        current["stein"]["scoring"]["mode"] = mode
-        table, member_values = self._tables(z, current, previous)
-        reference_mean = None if self.executor is None else lambda reference: self._tables(reference, current)[0].mean(axis=0)
+        table, member_values = self._tables(z, mode, previous)
+        reference_mean = None if self.executor is None else lambda reference: self._tables(reference, mode)[0].mean(axis=0)
         scores, raw, metadata = final_transform(self.args.output / "density", self.selection["members"],
-                                               table.mean(axis=0), z, self.args.device, current, reference_mean=reference_mean,
+                                               table.mean(axis=0), z, self.args.device, self.settings, mode=mode,
+                                               reference_mean=reference_mean,
                                                support_cache=self.support_cache)
         return scores, raw, table, member_values, metadata
 
@@ -1163,6 +1164,8 @@ def _validate_rescore_source(args, inputs, source_report):
 
     if not source_report.get("completed") or (source_report["seed"], source_report["scenario"], source_report["contract"]["method"]) != (args.seed, args.scenario, args.method):
         raise ValueError("Re-scoring source must be a completed result for the requested method, scenario and seed")
+    if source_report.get("checkpoint_policy", {}).get("name") == "last":
+        raise ValueError("Scoring migration requires the original lowest-loss producer, not a fixed-epoch result")
     old = source_report["contract"]["inputs"]
     if any(old.get(key) != inputs.get(key) for key in (
             "files", "event_ids_sha256", "shared_population", "variant", "preparation", "injection_scan")):
@@ -1179,20 +1182,15 @@ def _validate_rescore_source(args, inputs, source_report):
         raise ValueError("Re-scoring may change scoring settings only; model/training settings must match")
     original_scoring = deepcopy(original["stein"]["scoring"])
     current_scoring = deepcopy(settings["stein"]["scoring"])
-    if (current_scoring["mass_bins"] == 1 and current_scoring["final_transform"] == "identity"
-            and current_scoring["mode"] == "tail_focus" and original_scoring["mode"] in ("tail_focus", "potential_qnorm")):
-        if getattr(args, "rescore_in_place", False) and original_scoring != current_scoring:
-            raise ValueError("Use --rescore-from with a separate output root to migrate the scoring formulation")
-        if original_scoring["support_guard"] != current_scoring["support_guard"]:
-            raise ValueError("Scoring migration must preserve the original support correction")
-        if original_scoring["mass_bins"] not in (1, 8):
-            raise ValueError("Unexpected archived component normalization")
-        for key in ("mode", "mass_bins", "final_transform", "final_power", "final_mass_bins"):
-            original_scoring.pop(key, None)
-            current_scoring.pop(key, None)
-    for config in (original_scoring, current_scoring):
-        config.pop("support_guard")
-        config.pop("auto_switch")
+    if getattr(args, "rescore_in_place", False) and original_scoring != current_scoring:
+        raise ValueError("Use --rescore-from with a separate output root to migrate the scoring formulation")
+    if original_scoring["mass_bins"] not in (1, 8) or original_scoring.get("mode", "tail_focus") not in ("tail_focus", "potential_qnorm"):
+        raise ValueError("Unexpected archived component normalization or scoring mode")
+    original_scoring.pop("mode", None)
+    if current_scoring["mass_bins"] == 1 and current_scoring["final_transform"] == "identity":
+        for config in (original_scoring, current_scoring):
+            for key in ("mass_bins", "final_transform", "final_power", "final_mass_bins"):
+                config.pop(key, None)
     if original_scoring != current_scoring:
         raise ValueError("Re-scoring must preserve component weights, reference populations and inference settings")
     original["stein"]["scoring"] = settings["stein"]["scoring"]
@@ -1204,7 +1202,7 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
     from .enhancements import deterministic_spline_sums
     from .metrics import paired_score_metrics
     from .production import validate_result_scores
-    from .score_selection import MODES, freeze
+    from .score_selection import MODES, freeze, source_decision, _json_digest
     from .stein_scoring import transform_metadata, write_root_provenance
 
     source = (Path(args.rescore_from).resolve() / args.method / args.scenario / f"seed_{args.seed:03d}") if source is None else Path(source)
@@ -1213,14 +1211,25 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
         raise ValueError("Frozen re-scoring requires RIDDLE/IAD/Supervised and separate source/output directories")
     source_report = read_json(source / "result.json")
     settings = _validate_rescore_source(args, inputs, source_report)
-    identity = dict(protocol=RESCORE_PROTOCOL, source=str(source if source_name is None else source_name), source_report_sha256=file_digest(source / "result.json"),
+    extensions = (scoring_cache or {}).get("extensions")
+    evidence = (scoring_cache or {}).get("decision")
+    if evidence is None:
+        evidence = source_decision(source, source_report, settings)
+    if extensions:
+        settings["epochs"] = max(fit["trained_epochs"] for fit in evidence["contributing_fits"])
+    if scoring_cache is not None:
+        scoring_cache["decision"] = evidence
+    identity = dict(protocol=RESCORE_PROTOCOL, decision_sha256=_json_digest(evidence), source=str(source if source_name is None else source_name), source_report_sha256=file_digest(source / "result.json"),
                     scoring=settings["stein"]["scoring"], input_files=inputs["files"])
-    if checkpoints is not None:
+    if checkpoints is not None and source_name is not None:
         from .checkpoint_policy import source_identity
         identity["source_report_sha256"] = source_identity(source_report)
+    if checkpoints is not None:
         identity["witness_checkpoints"] = {name: [item["epoch"], item["sha256"]] for name, item in checkpoints.items()}
     identity_hash = identity_digest(identity)
     receipt = output / ".resume/rescore_identity.json"
+    if checkpoints is None and receipt.exists() and "witness_checkpoints" in read_json(receipt):
+        raise ValueError("This migration directory contains only fixed-epoch scores. Use a separate output root.")
     if receipt.exists() and read_json(receipt) != identity:
         raise ValueError("Re-scoring source or requested scoring settings changed; use another output root")
     result_path = output / "result.json"
@@ -1234,28 +1243,46 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
             return saved
     elif not receipt.exists() and any(p.name not in ("training.log", ".resume") for p in output.iterdir()):
         raise ValueError("Re-scoring requires a new output directory")
-    write_json(receipt, identity)
     if scoring_cache is None or scoring_cache.get("source") != identity["source_report_sha256"]:
         verify_artifacts(source, source_report["artifacts_sha256"], "Verify frozen re-scoring source", workers=args.verify_workers)
         if scoring_cache is not None:
-            scoring_cache.clear()
+            scoring_cache.update(decision=evidence, populations=None, support={})
             scoring_cache["source"] = identity["source_report_sha256"]
+    from .checkpoint_policy import checkpoint_diagnostics, lowest_plan, stage_selection
+    selection = read_json(source / "density/ensemble_selection.json")
+    lowest = None
     if checkpoints is None:
         _, selection = frozen_contract(source, source_report, args.verify_workers)
-    else:
-        from .checkpoint_policy import stage_selection
-        selection = read_json(source / "density/ensemble_selection.json")
+        if extensions or any(f["epochs"] != f["original_epochs"] or f["original_window"] != f["selection_window"]
+                             for f in evidence["contributing_fits"]):
+            lowest = lowest_plan(args, source, source_report, selection, evidence, extensions)
     if settings.get("core") != "stein_witness" or settings.get("input_space") == "physical":
         raise ValueError("Re-scoring requires the mass-conditioned latent Stein-witness core")
+    write_json(receipt, identity)
     torch.use_deterministic_algorithms(True)
     seed_start(args.seed)
     started = time.monotonic()
     emit_message(f"Frozen re-scoring START; seed={args.seed}; trained models reused")
-    _rescore_stage(source, output, source_report, args.io_workers, checkpoint_policy=checkpoints is not None, trend_only=trend_only)
-    if checkpoints is not None:
-        selection = stage_selection(args, source, selection, checkpoints, settings)
+    staged = checkpoints is not None or lowest is not None
+    _rescore_stage(source, output, source_report, args.io_workers, checkpoint_policy=staged, trend_only=trend_only, extensions=extensions)
+    populations = (scoring_cache or {}).get("populations")
+    if populations is None:
+        with deterministic_spline_sums():
+            populations = _reserved_data(args, source)
+        if scoring_cache is not None:
+            scoring_cache["populations"] = populations
+    decision = freeze(output / "density", evidence, populations)
+    selected_mode = decision["selected_scoring_mode"]
+    diagnostics = source_report.get("checkpoint_diagnostics")
+    if staged:
+        selection = stage_selection(args, source, selection, checkpoints or lowest, settings,
+                                    lowest=lowest is not None, extensions=extensions)
+        if not trend_only:
+            diagnostics = checkpoint_diagnostics(args, source, selection, settings)
     ensemble_inputs = read_json(source / "density/ensemble_inputs.json")
     ensemble_inputs["settings"] = settings
+    if extensions:
+        ensemble_inputs["epochs"] = settings["epochs"]
     write_json(output / "density/ensemble_inputs.json", ensemble_inputs)
     mapping_identity = ensemble_inputs["mapping_identity"]
     write_root_provenance(output / "density", selection["members"], selection.get("accepted_members", selection["members"]),
@@ -1267,14 +1294,6 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
         if checkpoints is not None:
             predictor.executor = resources.enter_context(ProcessPoolExecutor(max_workers=min(args.workers, len(predictor.members)),
                 mp_context=multiprocessing.get_context("spawn"), initializer=_inference_worker_init, initargs=(args.torch_threads,)))
-        populations = None if scoring_cache is None else scoring_cache.get("populations")
-        if populations is None:
-            populations = _selector_data(args, source, source_report)
-            if scoring_cache is not None:
-                scoring_cache["populations"] = populations
-        decision = freeze(output / "density", settings, args.method, populations,
-                          inputs["shared_population"], args.device, predictor=predictor)
-        selected_mode = decision["selected_mode"]
         effective = deepcopy(settings["stein"]["scoring"])
         effective["mode"] = selected_mode
         selection_hash = file_digest(output / "density/score_selection.json")
@@ -1284,7 +1303,7 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
                 mask = archive["mask"].astype(bool)
                 scores = np.full(len(mask), np.nan)
                 scores[mask] = predictor(archive["latent"], selected_mode)
-                return trend_metrics(archive["labels"], mask, scores, source_report, effective["auto_switch"]["efficiencies"])
+                return trend_metrics(archive["labels"], mask, scores, source_report)
         for partition in RESCORE_PARTITIONS:
             emit_message(f"Re-score {partition}; selected mode={selected_mode}")
             with np.load(source / f"{partition}_scores.npz", allow_pickle=False) as archive:
@@ -1292,7 +1311,7 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
             mask = arrays["mask"].astype(bool)
             endpoints = {}
             for mode in MODES:
-                result = predictor.values(arrays["latent"], mode, previous=arrays if checkpoints is None else None)
+                result = predictor.values(arrays["latent"], mode, previous=None if staged else arrays)
                 endpoints[mode] = result[0]
                 if mode == selected_mode:
                     selected_prediction = result
@@ -1306,7 +1325,8 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
                 arrays[name][:, mask] = values
             arrays["selected_scoring_mode"] = np.array(selected_mode)
             arrays["score_selection_sha256"] = np.array(selection_hash)
-            arrays["auto_switch_enabled"] = np.array(decision["enabled"])
+            arrays.pop("auto_switch_enabled", None)
+            arrays["validation_stein_discrepancy"] = np.array(decision["validation_stein_discrepancy"])
             suffix = "_support_guard" if effective["support_guard"]["enabled"] else ""
             arrays["score_kind"] = np.array(f"stein_{selected_mode}{suffix}_{effective['final_transform']}")
             arrays["fit_score_kind"] = arrays["accepted_fit_score_kind"] = np.array(f"stein_{selected_mode}")
@@ -1316,17 +1336,19 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
                 arrays[prefix + "_directories"] = np.array([m["directory"] for m in members])
             atomic_save_npz(output / f"{partition}_scores.npz", **arrays)
             if partition == "signal_region":
-                write_json(output / "score_comparison.json", paired_score_metrics(arrays, effective["auto_switch"]["efficiencies"]))
-    calibration = dict(schema=2, mode=selected_mode, settings=effective, auto_switch=decision,
+                write_json(output / "score_comparison.json", paired_score_metrics(arrays))
+    calibration = dict(schema=2, mode=selected_mode, settings=effective, selection=decision,
                        configured_candidate_provenance=read_json(output / "density/stein_scoring_calibration.json"),
                        final_reference=("q-reference B for support only" if effective["final_transform"] == "identity"
-                                        else "full q-reference B; identical for both candidates"),
+                                        else "shared reference B events; separate CDF per candidate"),
                        final_reference_sha256=decision["identity"]["reference_B_sha256"],
                        final_reference_events=decision["identity"]["reference_B_events"],
                        support_guard=effective["support_guard"], **transform_metadata(effective),
                        truth_labels_used_by_selector=False)
     write_json(output / "density/selected_scoring_calibration.json", calibration)
     protocol = read_json(source / "protocol.json")
+    if diagnostics is not None:
+        protocol["checkpoint_diagnostics"] = diagnostics
     calibration_text = ("no final calibration" if effective["final_transform"] == "identity"
                         else f"{effective['final_transform']} calibration")
     from .integrity import SCIENTIFIC_VERSION
@@ -1345,9 +1367,20 @@ def _rescore(args, inputs, *, source=None, source_name=None, checkpoints=None, t
     write_json(output / "protocol.json", protocol)
     write_json(output / "score_health.json", validate_result_scores(output, args.method))
     report = deepcopy(source_report)
+    if diagnostics is not None:
+        report["checkpoint_diagnostics"] = diagnostics
+    if extensions:
+        report["epochs"] = settings["epochs"]
+        protocol["epochs"] = settings["epochs"]
+        write_json(output / "protocol.json", protocol)
+    if lowest is not None:
+        protocol["selected_checkpoints"] = selection["selected_checkpoints"]
+        report["selected_checkpoints"] = selection["selected_checkpoints"]
+        write_json(output / "protocol.json", protocol)
     if checkpoints is not None:
+        from .checkpoint_policy import source_identity
         report["checkpoint_policy"] = dict(name="last", epoch_by_fit={name: item["epoch"] for name, item in checkpoints.items()},
-                                           source=str(source), source_identity=identity["source_report_sha256"],
+                                           source=str(source), source_identity=source_identity(source_report),
                                            published_selection_sha256=source_report["artifacts_sha256"]["density/ensemble_selection.json"])
         protocol["checkpoint_policy"] = report["checkpoint_policy"]
         protocol["ensemble"] = "Arithmetic mean of one specified checkpoint per selected fit"

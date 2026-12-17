@@ -23,12 +23,8 @@ from .worker_progress import ProgressStage
 PROTOCOL = "stein_witness_v2_exact_laplacian_mass_blind_qscore_cached_tail_rank_closure_gated"
 
 
-SELECTION_WINDOW = 100
-
-
 def validation_selection(history, count):
-    eligible = history[:SELECTION_WINDOW]
-    return ordered_epochs([row["validation_nll"] for row in eligible], min(count, len(eligible)))
+    return ordered_epochs([row["validation_objective"] for row in history], min(count, len(history)))
 
 
 class SteinPotential(nn.Module):
@@ -617,7 +613,8 @@ def _validate_recovery(checkpoint, epochs, settings, background_sha256, *, archi
     history = checkpoint.get("history")
     if type(epoch) is not int or not 0 <= epoch < epochs or not isinstance(history, list) or len(history) != epoch + 1:
         raise ValueError("Invalid Stein recovery history")
-    if any(row.get("epoch") != index or not np.isfinite([row.get("train_nll"), row.get("validation_nll")]).all()
+    if any(row.get("epoch") != index or row.get("validation_objective") != row.get("validation_nll")
+           or not np.isfinite([row.get("train_nll"), row.get("validation_nll")]).all()
            for index, row in enumerate(history)):
         raise ValueError("Invalid Stein recovery losses")
     candidates = checkpoint.get("candidates")
@@ -627,10 +624,7 @@ def _validate_recovery(checkpoint, epochs, settings, background_sha256, *, archi
     count = settings["training"]["selected_checkpoints"]
     expected = validation_selection(history, count)
     if archived_selection is not None and archived_selection != expected:
-        historical = ordered_epochs([row["validation_nll"] for row in history], min(count, len(history)))
-        if archived_selection != historical:
-            raise ValueError("Archived selection disagrees with its validation-loss history")
-        expected = historical
+        raise ValueError("Archived selection disagrees with full validation history")
     if [candidate.get("epoch") for candidate in candidates] != expected:
         raise ValueError("Stein recovery candidates disagree with validation history")
     expected_files = {}
@@ -734,7 +728,7 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
         "initialization": initialization,
         "settings": settings,
         "features": ztrain.shape[1],
-        "score": "negative learned Stein potential baseline; post-training scoring is independently configurable",
+        "score": "negative learned Stein potential baseline; event scoring follows the ensemble validation Stein discrepancy",
         "background_correction": (None if corrected_background is None else {
             "mode": background_correction["mode"],
             "protocol": background_correction["protocol"],
@@ -798,8 +792,7 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
             stopped = bool(control.get("early_stopping_patience", 0)
                            and epoch + 1 >= control.get("minimum_epochs", 1)
                            and stale >= control["early_stopping_patience"])
-            if epoch < SELECTION_WINDOW:
-                _offer(candidates, options["selected_checkpoints"], epoch, validation_loss, model)
+            _offer(candidates, options["selected_checkpoints"], epoch, validation_loss, model)
             epoch_seconds.append(time.monotonic() - epoch_started)
             durable = persist_boundary(epoch, epochs) or stopped
             if durable:
@@ -850,15 +843,15 @@ def train_stein_witness(train, validation, output, *, epochs, seed, device, chec
     weighting = additions.get("checkpoint_weighting", "uniform")
     if weighting != "uniform":
         raise ValueError("Stein checkpoint weighting must be uniform")
-    selected = np.asarray([history[index]["validation_nll"] for index in order], dtype=np.float64)
+    selected = np.asarray([history[index]["validation_objective"] for index in order], dtype=np.float64)
     checkpoint_weights = np.full(len(order), 1.0 / len(order), dtype=np.float64)
     write_json(output / "residual_selection.json", {
         "core": "stein_witness",
         "stein_protocol": PROTOCOL,
         "epochs": order,
-        "criterion": f"{len(order)} lowest validation Stein objectives through epoch {min(len(history), SELECTION_WINDOW)}",
+        "criterion": f"{len(order)} lowest validation Stein objectives through epoch {len(history)}",
         "checkpoint_policy": "lowest-loss",
-        "selection_window": [1, min(len(history), SELECTION_WINDOW)],
+        "selection_window": [1, len(history)],
         "completed_epochs_selected": [epoch + 1 for epoch in order],
         "witness_ensemble": "uniform arithmetic mean of selected Stein witness checkpoint scores",
         "checkpoint_weighting": weighting,

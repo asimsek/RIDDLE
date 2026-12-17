@@ -6,14 +6,13 @@ import numpy as np
 import torch
 from scipy.special import ndtri
 
-from .integrity import SCIENTIFIC_VERSION, require_finite
+from .integrity import SCIENTIFIC_VERSION
 from .storage import atomic_save_npz, digest, file_digest, load_checkpoint, open_npz, ram_file_cache, read_json, save_array, write_json
 
 SCORING_PROTOCOL = "stein_scoring_v6_full_b_reserved_selection"
 SUPPORT_CONTEXT_PROTOCOL = "sr_edge_clamped_gradient_support_v1"
 SUPPORT_CONTEXT_RANGE = (-1.0, 1.0)
 REFERENCE_SEEDS = {"mass_context": 93001, "background_sample": 93002, "split": 93003}
-SELECTOR_REFERENCE_SEEDS = {"mass_context": 94001, "background_sample": 94002}
 CALIBRATION_CACHE_BYTES = 128 << 20
 
 
@@ -96,6 +95,7 @@ def _ensemble_identity(root, selected, cfg, reference_meta):
     root = Path(root)
     return {
         "scoring_protocol": SCORING_PROTOCOL,
+        "candidate_reference_version": 2,
         "precalibration_scoring": _mode_identity(cfg),
         "reference_A_sha256": reference_meta["reference_A_sha256"],
         "reference_B_sha256": reference_meta["reference_B_sha256"],
@@ -401,67 +401,6 @@ def prepare_reference(root, members, validation, device, settings, mapping_ident
     return metadata
 
 
-def prepare_selector_reference(root, selected, settings, device):
-    root = Path(root)
-    reference, reference_meta = _load_reference_b(root)
-    cfg = _scoring(settings)
-    count = cfg["auto_switch"]["reference_c_samples"]
-    if not selected:
-        raise ValueError("Selector reference C requires selected Stein fits")
-    for member in selected:
-        inputs = json.loads((root / member["directory"] / "residual_training_inputs.json").read_text())
-        if (inputs.get("core") != "stein_witness" or inputs.get("features") != reference.shape[1]
-                or _background_identity(inputs) != reference_meta["background_model_hash"]):
-            raise ValueError("Selector reference C background identity differs from A/B")
-        correction = inputs.get("background_correction")
-        if correction is not None and file_digest(root / member["directory"] / "background_correction.pt") != correction["local_sha256"]:
-            raise ValueError("Selector reference C fit-local background changed")
-    contract = {
-        "scoring_protocol": SCORING_PROTOCOL,
-        "reference_C_events": count,
-        "seeds": SELECTOR_REFERENCE_SEEDS,
-        "background_model_hash": reference_meta["background_model_hash"],
-        "mapping_hash": reference_meta["mapping_hash"],
-        "mass_context_source": "reference_B_mass_empirical_distribution",
-        "mass_context_source_sha256": digest(reference[:, -1]),
-        "reference_B_sha256": reference_meta["reference_B_sha256"],
-    }
-    directory = root / "stein_scoring_reference_C" / _json_digest(contract)
-    directory.mkdir(parents=True, exist_ok=True)
-    meta_path, npz_path = directory / "reference.json", directory / "reference.npz"
-    if meta_path.exists():
-        saved = json.loads(meta_path.read_text())
-        if (saved.get("sampling_contract") != contract or not npz_path.is_file()
-                or saved.get("reference_file_sha256") != file_digest(npz_path)):
-            raise ValueError("Persisted selector reference C changed")
-        with np.load(npz_path, allow_pickle=False) as archive:
-            if set(archive.files) != {"reference_C"}:
-                raise ValueError("Invalid selector reference C arrays")
-            c = archive["reference_C"]
-        if (c.shape != (count, reference.shape[1]) or c.dtype != np.float32
-                or not np.isfinite(c).all() or digest(c) != saved.get("reference_C_sha256")):
-            raise ValueError("Persisted selector reference C changed")
-        return c, saved
-    from .training import residual_background_sample
-
-    contexts = np.random.default_rng(SELECTOR_REFERENCE_SEEDS["mass_context"]).choice(
-        reference[:, -1], count, replace=True
-    ).astype(np.float32)
-    c = np.ascontiguousarray(residual_background_sample(
-        root / selected[0]["directory"], contexts, count,
-        SELECTOR_REFERENCE_SEEDS["background_sample"], device,
-        batch_size=cfg["inference_batch_size"],
-    ), dtype=np.float32)
-    if c.shape != (count, reference.shape[1]) or not np.isfinite(c).all():
-        raise ValueError("Invalid generated selector reference C")
-    atomic_save_npz(npz_path, reference_C=c)
-    saved = {"schema": 1, "sampling_contract": contract, "reference_C_sha256": digest(c),
-             "reference_file": str(npz_path.relative_to(root)),
-             "reference_file_sha256": file_digest(npz_path), "truth_labels_used": False}
-    write_json(meta_path, saved)
-    return c, saved
-
-
 def _load_background(output, inputs, device):
     info = inputs.get("background_correction")
     if info is None:
@@ -691,10 +630,10 @@ def member_scores(output, order, z, device, *, mode=None, scoring_root=None, nor
     if inputs.get("core") != "stein_witness" or inputs.get("features") != z.shape[1] or not np.isfinite(z).all():
         raise ValueError("Invalid Stein scoring inputs")
     cfg = _scoring(inputs["settings"], archived=True) if scoring_settings is None else _scoring(scoring_settings)
-    mode = cfg["mode"] if mode is None else mode
+    mode = cfg.get("mode") if mode is None else mode
     if mode not in ("potential_raw", "potential_qnorm", "local_qnorm", "hybrid", "hybrid_gated", "sic_preserving", "tail_focus"):
         raise ValueError("Unknown Stein scoring mode")
-    if mode != cfg["mode"]:
+    if mode != cfg.get("mode"):
         cfg = dict(cfg)
         cfg["mode"] = mode
     model = build_potential(device, z.shape[1], inputs["settings"], initialization="random").eval()
@@ -832,7 +771,7 @@ def _ensemble_reference(root, selected, device, cfg, settings, reference=None, r
     return raw.astype(np.float32).astype(np.float64), reference, metadata
 
 
-def final_transform(root, selected, raw, z, device, settings, *, reference_mean=None, support_cache=None):
+def final_transform(root, selected, raw, z, device, settings, *, mode, reference_mean=None, support_cache=None):
     cfg = _scoring(settings)
     raw = np.asarray(raw, dtype=np.float64)
     z = np.asarray(z)
@@ -847,6 +786,10 @@ def final_transform(root, selected, raw, z, device, settings, *, reference_mean=
     reference_meta = None
     reference_penalty = None
     transform = cfg["final_transform"]
+    if transform != "identity":
+        if not mode:
+            raise ValueError("Missing scoring candidate for reference-B calibration")
+        cfg = dict(cfg, mode=mode)
     if cfg["support_guard"]["enabled"]:
         reference, reference_meta = _load_reference_b(root)
         cache_key = None
@@ -909,7 +852,9 @@ def final_transform(root, selected, raw, z, device, settings, *, reference_mean=
 
 def write_root_provenance(root, selected, accepted, settings, mapping_identity, final_metadata=None):
     root = Path(root)
-    cfg = _scoring(settings)
+    from .score_selection import read_decision
+    decision = read_decision(root)
+    cfg = dict(_scoring(settings), mode=decision["selected_scoring_mode"])
     reference = json.loads((root / "stein_scoring_reference.json").read_text())
     if reference.get("scoring_protocol") != SCORING_PROTOCOL:
         raise ValueError("Stein root provenance reference uses a different scoring protocol")
@@ -936,6 +881,7 @@ def write_root_provenance(root, selected, accepted, settings, mapping_identity, 
             policy=policy, trained_epochs=meta.get("trained_epochs"), selection_window=window,
             completed_epochs=[e + 1 for e in meta["epochs"]], validation_losses=meta.get("validation_objective"))
     scoring_identity = {
+        "decision_sha256": decision["decision_sha256"],
         "scoring_protocol": SCORING_PROTOCOL,
         "scoring": _scoring_identity(cfg),
         "reference_A_sha256": reference["reference_A_sha256"],

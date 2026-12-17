@@ -256,6 +256,9 @@ def main():
         wait_for_reuse_slot()
         verify_artifacts(args.output, saved["artifacts_sha256"])
         validate_result_scores(args.output, args.method)
+        if native_method and args.settings["riddle"].get("core") == "stein_witness":
+            from .score_selection import frozen_evidence
+            frozen_evidence(args.output / "density")
     if saved is not None:
         record_transition(
             args.output / ".resume/resume_history.json", saved["contract"], contract, changes,

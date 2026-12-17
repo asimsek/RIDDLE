@@ -51,7 +51,6 @@ def _map_oracle_rows(mapper, rows, expected_label):
 def _prepare_oracle_roles(args, mapper, training, validation, development):
     from .storage import digest
     from .populations import prepared_config, role_indices
-    from .model import with_mass_context
 
     data = Path(args.data)
     with open_npz(data / "event_ids.npz", allow_pickle=False) as archive:
@@ -71,8 +70,7 @@ def _prepare_oracle_roles(args, mapper, training, validation, development):
     qval_z, qval_mass = qval_all_z[qval_indices], qval_all_mass[qval_indices]
     qclosure_z, qclosure_mass = qval_all_z[qclosure_indices], qval_all_mass[qclosure_indices]
     if population is not None:
-        selector.update(q=with_mass_context(qval_all_z[qparts["selector"]], qval_all_mass[qparts["selector"]]),
-                        q_ids=ids["innerdata_extrabkg_val.npy"][qparts["selector"]])
+        selector["q_ids"] = ids["innerdata_extrabkg_val.npy"][qparts["selector"]]
     if args.method == "iad":
         ptrain = training
         pvalidation = validation
@@ -86,7 +84,7 @@ def _prepare_oracle_roles(args, mapper, training, validation, development):
         signal_train = load_array(data / "innerdata_extrasig_train.npy", allow_pickle=False)
         signal_val = load_array(data / "innerdata_extrasig_val.npy", allow_pickle=False)
         ptrain, _, _ = _map_oracle_rows(mapper, signal_train, 1)
-        pvalidation, pval_z, pval_mass = _map_oracle_rows(mapper, signal_val, 1)
+        pvalidation, _, _ = _map_oracle_rows(mapper, signal_val, 1)
         member_splits = None
         source_ids = ids["innerdata_extrasig_train.npy"]
         p_definition = "pure simulated signal in the signal region"
@@ -96,8 +94,7 @@ def _prepare_oracle_roles(args, mapper, training, validation, development):
         if population is not None:
             pparts = role_indices(len(signal_val), population["validation_roles"]["supervised_signal"],
                                   ("assessment", "selector"), _oracle_role_seed(args.seed, "oracle_signal_validation"))
-            selector.update(p=with_mass_context(pval_z[pparts["selector"]], pval_mass[pparts["selector"]]),
-                            p_ids=p_validation_ids[pparts["selector"]])
+            selector["p_ids"] = p_validation_ids[pparts["selector"]]
             pvalidation = pvalidation[pparts["assessment"]]
             p_validation_ids = p_validation_ids[pparts["assessment"]]
     else:
@@ -125,7 +122,7 @@ def _prepare_oracle_roles(args, mapper, training, validation, development):
         "q_validation_event_ids_sha256": digest(ids["innerdata_extrabkg_val.npy"][qval_indices]),
         "q_closure_event_ids_sha256": digest(ids["innerdata_extrabkg_val.npy"][qclosure_indices]),
         "selector_reserves": {k: digest(v) for k, v in selector.items()},
-        "selector_counts": {k: len(v) for k, v in selector.items() if k in ("p", "q")},
+        "selector_counts": {k[:-4]: len(v) for k, v in selector.items()},
     }
     if population is not None:
         selector["used_ids"] = np.concatenate([p_train_ids, p_validation_ids, ids["innerdata_extrabkg_train.npy"],
@@ -435,12 +432,20 @@ def finish(args, contract, *, acceleration,
         score_decision = None
         effective_scoring = dict(settings["riddle"]["stein"]["scoring"]) if core == "stein_witness" else None
         try:
-            if shared_scoring:
-                from .score_selection import selector_populations, freeze, predict as adaptive_predict
-                selector_data = selector_populations(development, oracle_roles, args.method, evaluation_ids["signal_region"])
-                score_decision = freeze(output / "density", settings["riddle"], args.method,
-                    selector_data, contract["inputs"]["shared_population"], args.device)
-                effective_scoring["mode"] = score_decision["selected_mode"]
+            if core == "stein_witness":
+                from .score_selection import reserved_populations, freeze, frozen_evidence, validation_decision, predict as adaptive_predict
+                from .stein_scoring import write_root_provenance
+                density = output / "density"
+                reserves = (reserved_populations(development, oracle_roles, args.method, evaluation_ids["signal_region"])
+                            if shared_scoring else None)
+                evidence = (frozen_evidence(density, original=True) if (density / "score_selection.json").exists()
+                            else validation_decision(density, settings["riddle"]))
+                score_decision = freeze(density, evidence, reserves)
+                effective_scoring["mode"] = score_decision["selected_scoring_mode"]
+                write_root_provenance(density, result["members"], result["accepted_members"], settings["riddle"],
+                                      mapping_identity if mapping_identity is not None else {
+                                          "training_latents_sha256": digest(training),
+                                          "validation_latents_sha256": digest(validation)})
             for partition, (rows, region, z, mask, preprocessing_mask, score_domain_mask) in mapped.items():
                 endpoints = {}
                 if shared_scoring:
@@ -512,8 +517,8 @@ def finish(args, contract, *, acceleration,
                         aligned_endpoint = np.full(len(rows), np.nan, dtype=values.dtype)
                         aligned_endpoint[mask] = values
                         arrays["pew_scores" if mode == "tail_focus" else "potential_qnorm_scores"] = aligned_endpoint
-                    arrays["selected_scoring_mode"] = np.array(score_decision["selected_mode"])
-                    arrays["auto_switch_enabled"] = np.array(score_decision["enabled"])
+                    arrays["selected_scoring_mode"] = np.array(score_decision["selected_scoring_mode"])
+                    arrays["validation_stein_discrepancy"] = np.array(score_decision["validation_stein_discrepancy"])
                     arrays["shared_evaluation_event_ids_sha256"] = np.array(contract["inputs"]["shared_population"]["evaluation_event_ids_sha256"])
                     arrays["score_selection_sha256"] = np.array(file_digest(output / "density/score_selection.json"))
                 if partition in evaluation_ids: arrays["event_ids"] = evaluation_ids[partition]
@@ -568,8 +573,7 @@ def finish(args, contract, *, acceleration,
         atomic_save_npz(output / f"{partition}_scores.npz", **arrays)
     if shared_scoring:
         from .metrics import paired_score_metrics
-        write_json(output / "score_comparison.json", paired_score_metrics(
-            exports["signal_region"], settings["riddle"]["stein"]["scoring"]["auto_switch"]["efficiencies"]))
+        write_json(output / "score_comparison.json", paired_score_metrics(exports["signal_region"]))
     write_json(output / "mapping_acceptance.json", acceptance)
     stein_scoring = (read_json(output / "density/stein_scoring_calibration.json")
                      if core == "stein_witness" else None)
@@ -578,10 +582,10 @@ def finish(args, contract, *, acceleration,
         from .stein_scoring import transform_metadata
         stein_scoring = {
             "schema": 2, "mode": effective_scoring["mode"], "settings": effective_scoring,
-            "auto_switch": score_decision,
+            "selection": score_decision,
             "configured_candidate_provenance": stein_scoring,
             "final_reference": ("q-reference B for support only" if effective_scoring["final_transform"] == "identity"
-                                else "full q-reference B; identical for both candidates and on/off"),
+                                else "shared reference B events; separate CDF per candidate"),
             "final_reference_sha256": score_decision["identity"]["reference_B_sha256"],
             "final_reference_events": score_decision["identity"]["reference_B_events"],
             "support_guard": effective_scoring["support_guard"],

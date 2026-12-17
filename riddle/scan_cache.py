@@ -173,16 +173,19 @@ def resolve_reference(root, report):
 
 def _frozen_reference_content(report):
     from .full_mass import RESCORE_MUTABLE_ARTIFACTS
+    from .checkpoint_policy import shared_artifact
     from .settings import validate_residual
 
     value = reference_content(report)
     value.pop("rescoring", None)
+    value.pop("selected_checkpoints", None)
     residual = validate_residual(value["contract"]["settings"]["riddle"], archived=True)
-    for field in ("support_guard", "auto_switch", "mode", "mass_bins", "final_transform", "final_power", "final_mass_bins"):
+    for field in ("selection", "mode", "mass_bins", "final_transform", "final_power", "final_mass_bins"):
         residual["stein"]["scoring"].pop(field, None)
     value["contract"]["settings"]["riddle"] = residual
     value["artifacts_sha256"] = {name: checksum for name, checksum in value["artifacts_sha256"].items()
-                                 if name not in RESCORE_MUTABLE_ARTIFACTS}
+                                 if name not in RESCORE_MUTABLE_ARTIFACTS and shared_artifact(name)
+                                 and "stein_scoring_reference_C" not in Path(name).parts}
     return value
 
 
@@ -225,6 +228,8 @@ def refresh_reference(root, output, report, inputs, settings, *, workers=1, prod
         original = read_json(source / "result.json")
         if original.get("completed") is not True or original.get("scan_reuse") is not None:
             raise ValueError("Scan references require an original completed result; finish its re-scoring first")
+        if original.get("checkpoint_policy", {}).get("name") == "last":
+            raise ValueError("A fixed-epoch result cannot replace a lowest-loss scan producer")
         point = inputs.get("injection_scan") or {}
         if (point.get("schema") != 2 or point != report["contract"]["inputs"].get("injection_scan")
                 or point.get("signal_events") != original["contract"]["inputs"].get("preparation", {}).get("injected_signal_rows")
@@ -232,7 +237,14 @@ def refresh_reference(root, output, report, inputs, settings, *, workers=1, prod
             raise ValueError("Scan reference requires the identical nominal prepared-data population")
         if _frozen_reference_content(report) != _frozen_reference_content(original):
             raise ValueError("Scan producer training, fits, populations or non-scoring provenance changed; reference refresh refused")
-        current = validate_residual(original["contract"]["settings"]["riddle"], archived=True)
+        from .score_selection import read_decision
+        decision = read_decision(source / "density")
+        identity = original.get("rescoring", {}).get("identity", {})
+        if identity.get("decision_sha256") != decision["decision_sha256"]:
+            raise ValueError("Nominal scan producer lacks a verified matching scoring decision")
+        if reuse.get("source_result_sha256") and producers and reuse["source_result_sha256"] != identity.get("source_report_sha256"):
+            raise ValueError("Nominal scan producer has different original checkpoints")
+        current = validate_residual(original["contract"]["settings"]["riddle"])
         if current["stein"]["scoring"] != settings["stein"]["scoring"]:
             raise ValueError("Re-score the referenced main result with the requested scoring settings before updating this scan")
         verify_artifacts(source, original["artifacts_sha256"], "Verify updated scan producer", workers=workers)
@@ -399,6 +411,11 @@ def reuse_completed(output, contract, candidates=(), *, resume=False, allow_code
         verify_artifacts(source, artifacts, "Verify reusable scan artifacts")
         from .production import validate_result_scores
         validate_result_scores(source, contract["method"])
+        if contract["method"] in ("riddle", "iad", "supervised") and contract["settings"]["riddle"].get("core") == "stein_witness":
+            from .score_selection import frozen_evidence
+            frozen_evidence(source / "density")
+            if original.get("checkpoint_policy"):
+                raise ValueError("A fixed-epoch result cannot replace a lowest-loss scan producer")
         if contract["method"] == "ranode":
             from external.ranode_utils.runner import validate_result_normalization
             validate_result_normalization(source, original)

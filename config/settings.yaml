@@ -27,19 +27,9 @@ riddle:
     closure_mass_bins: 8
     ensemble_fit_selection: all-valid
     scoring:
-      mode: tail_focus
-      auto_switch:
-        enabled: {riddle: false, iad: false, supervised: false}
-        fallback: {riddle: tail_focus, iad: tail_focus, supervised: potential_qnorm}
-        reference_c_samples: 131072
-        efficiencies: [0.004, 0.01, 0.05, 0.1]
-        weights: [0.5, 0.3, 0.15, 0.05]
-        confidence: 0.99
-        bootstrap_replicas: 4000
-        min_tail_events: 50
-        seed: 75501
-        background_control: true
-        require_all_working_points: true
+      selection:
+        policy: validation_stein_discrepancy
+        threshold: 1.0
       reference_samples: 524288
       reference_split: 0.5
       mass_bins: 1

@@ -559,7 +559,7 @@ def load_scores(root, report, name, *, attempt=None, for_rebuild=False, scan_onl
         fields = ("score_kind", "fit_score_kind", "event_ids", "preprocessing_mask", "score_domain_mask", "score_scope")
         if saved_health is None:
             fields += ("raw_scores", "accepted_fit_indices", "accepted_fit_seeds", "fit_indices", "pew_scores",
-                       "potential_qnorm_scores", "selected_scoring_mode", "auto_switch_enabled", "score_selection_sha256")
+                       "potential_qnorm_scores", "selected_scoring_mode", "validation_stein_discrepancy", "score_selection_sha256")
         data.update({key: archive[key] for key in fields if key in names})
         if saved_health is None and "fit_scores" in names:
             data["fit_scores"] = archive["fit_scores"]
@@ -4458,6 +4458,10 @@ def main(argv=None):
             args.methods = list(dict.fromkeys(method_family(method) for method in args.methods))
         groups = discover(args.results, args.methods)
         scan_groups = discover(args.results, args.methods, scan=True)
+        from .checkpoint_policy import lowest_result
+        for group in (*groups.values(), *scan_groups.values()):
+            for method in group.keys() & RIDDLE_NATIVE_METHODS:
+                group[method] = lowest_result(*group[method])
         if not groups and not scan_groups:
             colored_status("No completed results for the requested methods", kind="WARNING")
             return 0

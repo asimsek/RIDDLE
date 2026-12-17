@@ -2880,7 +2880,7 @@ def event_count_text(count, sample, validation=False):
     return f"{number:,}" + (f" {noun}" if noun else "")
 
 
-def compact_configuration_rows(extracted, checkpoint_policy=None, checkpoint_history=None):
+def compact_configuration_rows(extracted, checkpoint_policy=None, checkpoint_history=None, scoring=None):
     values = {}
     for row in extracted:
         name = row.get("setting", row.get("Setting", row.get("name", "")))
@@ -2939,11 +2939,17 @@ def compact_configuration_rows(extracted, checkpoint_policy=None, checkpoint_his
     optimizer = [part for part in (f"batch {batch}" if batch is not None else None, f"learning rate {lr}" if lr is not None else None, f"weight decay {wd}" if wd is not None else None, f"gradient clip {clip}" if clip is not None else None) if part]
     if optimizer:
         rows.append(("Stein optimization", "; ".join(optimizer)))
-    mode = get("settings.riddle.stein.scoring.mode")
+    mode = (scoring or {}).get("mode", get("settings.riddle.stein.scoring.mode"))
+    if get("settings.riddle.stein.scoring.selection.policy"):
+        rows.append(("Scoring selection", "Validation Stein discrepancy, threshold 1"))
+    if mode == "potential_qnorm":
+        mode = "potential only"
     energy = get("settings.riddle.stein.scoring.energy_weight")
     operator = get("settings.riddle.stein.scoring.operator_weight")
     gate = get("settings.riddle.stein.scoring.operator_gate_z")
     temperature = get("settings.riddle.stein.scoring.operator_temperature")
+    if mode == "potential only":
+        energy = operator = gate = temperature = None
     scoring = [part for part in (text_value(mode) if mode is not None else None, f"energy weight {energy}" if energy is not None else None, f"operator weight {operator}" if operator is not None else None, f"gate z {gate}" if gate is not None else None, f"temperature {temperature}" if temperature is not None else None) if part]
     if scoring:
         rows.append(("Stein scoring", "; ".join(scoring)))
@@ -3049,9 +3055,9 @@ def export_tables(groups, cache, loader, output, file_formats, data_root, verbos
         protocol = scientific_protocol(report)
         scoring = read_metadata(root, report, "protocol.json").get("stein_scoring") or {}
         history = scoring.get("configured_candidate_provenance", scoring).get("checkpoint_history")
-        for setting, value in compact_configuration_rows(extracted, report.get("checkpoint_policy"), history):
+        for setting, value in compact_configuration_rows(extracted, report.get("checkpoint_policy"), history, scoring):
             configuration_values[(variant, protocol, setting)][scenario].add(str(value))
-    setting_order = ["Model", "Stein architecture", "Stein ensemble", "Witness selection", "Stein optimization", "Stein scoring", "Component normalization", "Support guard", "Final calibration", "Stein reference", "Background map", "Background-map training", "Background correction"]
+    setting_order = ["Model", "Stein architecture", "Stein ensemble", "Witness selection", "Stein optimization", "Scoring selection", "Stein scoring", "Component normalization", "Support guard", "Final calibration", "Stein reference", "Background map", "Background-map training", "Background correction"]
     table2 = []
     for (variant, protocol, setting), by_scenario in sorted(configuration_values.items(), key=lambda item: (VARIANT_ORDER.index(item[0][0]) if item[0][0] in VARIANT_ORDER else 99, setting_order.index(item[0][2]) if item[0][2] in setting_order else 99, item[0][2])):
         normalized = {scenario: sorted(values) for scenario, values in by_scenario.items()}
@@ -3554,6 +3560,9 @@ def plot_checkpoint_trends(args, groups):
             table = read_json(path)
             if table["source_identity"] != source_identity(read_json(root / "result.json")):
                 raise ValueError(f"Stale checkpoint trend table: {path}")
+            index = path.parent / "index.json"
+            if index.is_file() and read_json(index).get("decision_sha256") != table.get("decision_sha256"):
+                raise ValueError(f"Checkpoint trend decision changed: {path}")
             if table["missing_epochs"]:
                 print(f"[TRENDS] {identity} {method}: unavailable epochs {table['missing_epochs']}", flush=True)
             panels[identity[-1], method, identity[0]].append((identity[1], table["epochs"]))
@@ -3599,9 +3608,12 @@ def run(args):
                                          workers=args.io_workers, verbose=args.verbose)
     if args.checkpoint_trends:
         return plot_checkpoint_trends(args, groups_all)
-    if args.checkpoint_policy == "lowest-loss":
-        return render_policy(args, groups_all)
-    from riddle.checkpoint_policy import METHODS, checkpoint_result
+    from riddle.checkpoint_policy import METHODS, checkpoint_result, lowest_result
+    if args.checkpoint_policy != "last":
+        primary_groups = {key: {method: lowest_result(*pair) if method in METHODS else pair
+                                for method, pair in group.items()} for key, group in groups_all.items()}
+        if args.checkpoint_policy == "lowest-loss":
+            return render_policy(args, primary_groups)
     from riddle.checkpoint_overlay import CheckpointOverlay
 
     selected = {}
@@ -3672,7 +3684,7 @@ def run(args):
         overlay.last = False
         token = _CHECKPOINT_OVERLAY.set((overlay, options.output))
         try:
-            result = render_policy(options, groups_all)
+            result = render_policy(options, primary_groups)
             for key in list(overlay.tables):
                 write_table_rows(options.output / key, [], args.file_formats, overwrite=args.overwrite)
         finally:
